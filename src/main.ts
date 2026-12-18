@@ -169,8 +169,8 @@ async function bootstrap(): Promise<void> {
       sim.loadSaveData(autosaved);
     }
   }
-  ctx.setAtmosphere(sim.timeOfDay, sim.season);
-  clouds.setAtmosphere(sim.timeOfDay, sim.season);
+  ctx.setAtmosphere(sim.timeOfDay, sim.season, true);
+  clouds.setAtmosphere(sim.timeOfDay, sim.season, true);
   focusTownCenter();
   hud.render();
 
@@ -371,6 +371,7 @@ async function bootstrap(): Promise<void> {
     ctx.updateKeyboardPan(dt, pressedKeys);
     ctx.updateTurntable(dt, hud.turntable, pressedKeys);
     ctx.controls.update();
+    ctx.updateAtmosphere(dt, elapsed);
     world.updateVisuals(elapsed);
     clouds.update(dt, elapsed, ctx.camera);
     sim.update(dt, elapsed, ctx.camera);

@@ -49,6 +49,64 @@ function createStaticVertexMaterial(): THREE.MeshStandardMaterial {
   });
 }
 
+/**
+ * Builds a terrain column BoxGeometry with a crisp untinted top face and subtle
+ * earth/cliff side-shading so elevated highland terraces and coastlines read cleanly
+ * on both WebGPU and WebGL2 backends.
+ */
+function createTerrainColumnGeometry(): THREE.BufferGeometry {
+  const geo = new THREE.BoxGeometry(TILE_SIZE * 0.995, 1.0, TILE_SIZE * 0.995, 1, 3, 1);
+  geo.translate(0, -0.5, 0);
+
+  const pos = geo.getAttribute("position");
+  const norm = geo.getAttribute("normal");
+  const colors = new Float32Array(pos.count * 3);
+
+  for (let i = 0; i < pos.count; i++) {
+    const ny = norm.getY(i);
+    const nx = Math.abs(norm.getX(i));
+    const y = pos.getY(i); // 0 at top surface, -1 at column base
+
+    let r = 1.0;
+    let g = 1.0;
+    let b = 1.0;
+
+    if (ny > 0.5) {
+      // Top surface stays pure white so instanceColor renders exact biome/season tile color
+      r = 1.0;
+      g = 1.0;
+      b = 1.0;
+    } else if (ny < -0.5) {
+      r = 0.36;
+      g = 0.32;
+      b = 0.28;
+    } else {
+      // Side faces: subtle turf lip near top transitioning to earthy cliff shading below
+      const faceShade = nx > 0.5 ? 0.93 : 1.02;
+      if (y > -0.15) {
+        r = 0.9 * faceShade;
+        g = 0.92 * faceShade;
+        b = 0.86 * faceShade;
+      } else if (y > -0.55) {
+        r = 0.66 * faceShade;
+        g = 0.58 * faceShade;
+        b = 0.49 * faceShade;
+      } else {
+        r = 0.48 * faceShade;
+        g = 0.42 * faceShade;
+        b = 0.36 * faceShade;
+      }
+    }
+
+    colors[i * 3] = Math.min(1, r);
+    colors[i * 3 + 1] = Math.min(1, g);
+    colors[i * 3 + 2] = Math.min(1, b);
+  }
+
+  geo.setAttribute("color", new THREE.BufferAttribute(colors, 3));
+  return geo;
+}
+
 function runChamferDistance(dist: Float32Array, size: number): void {
   const diag = Math.SQRT2;
   for (let z = 0; z < size; z++) {
@@ -164,12 +222,12 @@ export class IslandWorld {
     this.worldGroup.add(seabed);
 
     // Build GPU-instanced pools for terrain, stones, steps, swaying foliage, and natural props
-    const terrainGeo = new THREE.BoxGeometry(TILE_SIZE * 0.995, 1.0, TILE_SIZE * 0.995);
-    terrainGeo.translate(0, -0.5, 0);
+    const terrainGeo = createTerrainColumnGeometry();
     const terrainMat = new THREE.MeshStandardMaterial({
       color: 0xffffff,
       roughness: 0.92,
       flatShading: true,
+      vertexColors: true,
     });
     this.terrainPool = new TileInstancePool(terrainGeo, terrainMat, {
       castShadow: true,
@@ -223,7 +281,7 @@ export class IslandWorld {
       { castShadow: false, receiveShadow: true },
     );
     this.wheatPool = new TileInstancePool(
-      bakeGroupGeometry(assets.clone("wheat_patch")),
+      bakeGroupGeometry(assets.clone("wheat_patch"), { normalizeColor: true }),
       wheatHandle.material,
       { castShadow: true, receiveShadow: true },
     );
@@ -408,6 +466,20 @@ export class IslandWorld {
     return new THREE.Color(0xffffff);
   }
 
+  private computeCropColor(cropStage: number, gx: number, gz: number): THREE.Color {
+    const t = THREE.MathUtils.clamp((cropStage - 0.25) / 0.75, 0, 1);
+    const sprout = new THREE.Color(0x67b848);
+    const ripening = new THREE.Color(0xc4cc4b);
+    const harvestGold = new THREE.Color(0xf2c244);
+
+    const color =
+      t < 0.5 ? sprout.lerp(ripening, t * 2) : ripening.lerp(harvestGold, (t - 0.5) * 2);
+
+    const jitter = (deterministicTileNoise(this.config.seed, gx + 19, gz + 37) - 0.5) * 0.045;
+    color.offsetHSL(0, 0, jitter);
+    return color;
+  }
+
   private rebuildAllPools(): void {
     const terrainEntries: InstancePoolEntry[] = [];
     const stoneEntries: InstancePoolEntry[] = [];
@@ -487,6 +559,7 @@ export class IslandWorld {
             gx,
             gz,
             matrix: this.composeMatrix(pos.x, tile.elevation, pos.z, 0, 1, s, 1),
+            color: this.computeCropColor(tile.cropStage, gx, gz),
           });
         }
 
@@ -616,7 +689,12 @@ export class IslandWorld {
     } else if (terrain === "farm") {
       tile.cropStage = 0.25;
       const s = THREE.MathUtils.lerp(0.25, 1.1, tile.cropStage);
-      this.wheatPool.upsert(gx, gz, this.composeMatrix(pos.x, tile.elevation, pos.z, 0, 1, s, 1));
+      this.wheatPool.upsert(
+        gx,
+        gz,
+        this.composeMatrix(pos.x, tile.elevation, pos.z, 0, 1, s, 1),
+        this.computeCropColor(tile.cropStage, gx, gz),
+      );
     }
   }
 
@@ -628,6 +706,11 @@ export class IslandWorld {
       tile.gx,
       tile.gz,
       this.composeMatrix(pos.x, tile.elevation, pos.z, 0, 1, s, 1),
+    );
+    this.wheatPool.updateColor(
+      tile.gx,
+      tile.gz,
+      this.computeCropColor(tile.cropStage, tile.gx, tile.gz),
     );
   }
 

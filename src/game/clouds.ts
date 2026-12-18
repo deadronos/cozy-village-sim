@@ -65,8 +65,11 @@ export class CloudSystem {
   public readonly group = new THREE.Group();
   private clouds: CloudEntry[] = [];
   private baseColor = new THREE.Color(0xfffdf8);
+  private targetColor = new THREE.Color(0xfffdf8);
   private baseOpacity = 0.82;
+  private targetOpacity = 0.82;
   private windSpeed = 0.72;
+  private targetWindSpeed = 0.72;
 
   constructor(scene: THREE.Scene) {
     scene.add(this.group);
@@ -109,27 +112,38 @@ export class CloudSystem {
     }
   }
 
-  public setAtmosphere(tod: TimeOfDay, season: Season): void {
+  public setAtmosphere(tod: TimeOfDay, season: Season, immediate = false): void {
     if (tod === "dusk") {
-      this.baseColor.setHex(0x5d6f9a);
-      this.baseOpacity = 0.52;
+      this.targetColor.setHex(0x5d6f9a);
+      this.targetOpacity = 0.52;
     } else if (tod === "golden") {
-      this.baseColor.setHex(season === "winter" ? 0xf6e6dc : 0xffe0bd);
-      this.baseOpacity = 0.78;
+      this.targetColor.setHex(season === "winter" ? 0xf6e6dc : 0xffe0bd);
+      this.targetOpacity = 0.78;
     } else {
-      this.baseColor.setHex(season === "winter" ? 0xf0f6fc : 0xfffdf8);
-      this.baseOpacity = season === "winter" ? 0.86 : 0.82;
+      this.targetColor.setHex(season === "winter" ? 0xf0f6fc : 0xfffdf8);
+      this.targetOpacity = season === "winter" ? 0.86 : 0.82;
     }
 
-    this.windSpeed = season === "autumn" || season === "winter" ? 0.95 : 0.68;
+    this.targetWindSpeed = season === "autumn" || season === "winter" ? 0.95 : 0.68;
 
-    for (const c of this.clouds) {
-      c.material.color.copy(this.baseColor);
+    if (immediate) {
+      this.baseColor.copy(this.targetColor);
+      this.baseOpacity = this.targetOpacity;
+      this.windSpeed = this.targetWindSpeed;
+      for (const c of this.clouds) {
+        c.material.color.copy(this.baseColor);
+      }
     }
   }
 
   public update(dt: number, elapsed: number, camera: THREE.Camera): void {
+    const blend = 1 - Math.exp(-dt * 3.4);
+    this.baseColor.lerp(this.targetColor, blend);
+    this.baseOpacity = THREE.MathUtils.lerp(this.baseOpacity, this.targetOpacity, blend);
+    this.windSpeed = THREE.MathUtils.lerp(this.windSpeed, this.targetWindSpeed, blend);
+
     for (const c of this.clouds) {
+      c.material.color.copy(this.baseColor);
       const move = this.windSpeed * c.speedFactor * dt;
       c.mesh.position.x += WIND_DIR_X * move;
       c.mesh.position.z += WIND_DIR_Z * move;
