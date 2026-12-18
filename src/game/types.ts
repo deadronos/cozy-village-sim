@@ -95,7 +95,10 @@ export type BuildingKind =
   | "stone_wall"
   | "lantern"
   | "flower_box"
-  | "bench";
+  | "bench"
+  | "wishing_fountain"
+  | "bandstand"
+  | "lighthouse";
 
 export type VillagerJob =
   | "builder"
@@ -159,6 +162,8 @@ export interface BuildingDefinition {
   decor?: boolean;
   walkable?: boolean;
   unique?: boolean;
+  landmark?: boolean;
+  unlockTier?: number;
 }
 
 export interface GridTile {
@@ -443,6 +448,42 @@ export const BUILDING_DEFS: Record<BuildingKind, BuildingDefinition> = {
     buildTime: 0,
     coziness: 3,
     decor: true,
+  },
+  wishing_fountain: {
+    kind: "wishing_fountain",
+    name: "Wishing Fountain",
+    icon: "⛲",
+    description: "Sparkling tiered stone fountain (+16 Coziness). Unlocks at Cozy Village.",
+    cost: { stone: 10, planks: 2 },
+    buildTime: 4.5,
+    coziness: 16,
+    landmark: true,
+    unlockTier: 1,
+  },
+  bandstand: {
+    kind: "bandstand",
+    name: "Village Bandstand",
+    icon: "🎶",
+    description:
+      "Festive timber pavilion with warm dusk lanterns (+22 Coziness). Unlocks at Thriving Settlement.",
+    cost: { wood: 12, planks: 6, stone: 6 },
+    buildTime: 5.5,
+    coziness: 22,
+    landmark: true,
+    unlockTier: 2,
+  },
+  lighthouse: {
+    kind: "lighthouse",
+    name: "Coastal Lighthouse",
+    icon: "🗼",
+    description:
+      "Place on sandy shoreline. Sweeping beacon guiding distant sailboats (+28 Coziness). Unlocks at Bustling Harbor Town.",
+    cost: { stone: 16, planks: 8, tools: 2 },
+    buildTime: 6.5,
+    coziness: 28,
+    shoreOnly: true,
+    landmark: true,
+    unlockTier: 3,
   },
 };
 

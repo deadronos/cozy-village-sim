@@ -1,5 +1,10 @@
 import * as THREE from "three";
 import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
+import {
+  buildProceduralLandmarkTemplate,
+  PROCEDURAL_LANDMARK_KINDS,
+  type ProceduralLandmarkKind,
+} from "./landmarks.ts";
 import { JOB_META, type BuildingKind, type VillagerJob } from "./types.ts";
 
 export type AssetKey =
@@ -16,7 +21,9 @@ export type AssetKey =
   | "wheat_patch"
   | "path_stones";
 
-const ASSET_PATHS: Record<AssetKey, string> = {
+type GlbAssetKey = Exclude<AssetKey, ProceduralLandmarkKind>;
+
+const ASSET_PATHS: Record<GlbAssetKey, string> = {
   town_hall: "assets/models/town_hall.glb",
   cottage: "assets/models/cottage.glb",
   lumber_hut: "assets/models/lumber_hut.glb",
@@ -119,10 +126,18 @@ export class AssetLibrary {
         onProgress?.(loaded, total);
       }),
     );
+    // Register procedural landmark templates (no external GLB required)
+    for (const landmarkKind of PROCEDURAL_LANDMARK_KINDS) {
+      this.templates.set(landmarkKind, buildProceduralLandmarkTemplate(landmarkKind));
+    }
   }
 
   public clone(key: AssetKey): THREE.Group {
-    const tpl = this.templates.get(key);
+    let tpl = this.templates.get(key);
+    if (!tpl && PROCEDURAL_LANDMARK_KINDS.has(key as ProceduralLandmarkKind)) {
+      tpl = buildProceduralLandmarkTemplate(key as ProceduralLandmarkKind);
+      this.templates.set(key, tpl);
+    }
     if (!tpl) {
       throw new Error(`Asset not loaded: ${key}`);
     }

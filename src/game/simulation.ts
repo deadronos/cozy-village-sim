@@ -6,6 +6,16 @@ import {
   createCarriedResourceMesh,
   syncBuildingUpgradeVisuals,
 } from "./decorations.ts";
+import { animateLandmarkVisuals } from "./landmarks.ts";
+import {
+  getTierForMilestoneCount,
+  VALID_MILESTONE_IDS,
+  VILLAGE_MILESTONES,
+  VILLAGE_TIERS,
+  type MilestoneDefinition,
+  type VillageProgressSnapshot,
+  type VillageTierDefinition,
+} from "./milestones.ts";
 import {
   computeWalkableComponents,
   findGridPath,
@@ -16,7 +26,7 @@ import {
   isWalkableTile,
   type PathOptions,
 } from "./pathfinding.ts";
-import { SAVE_SCHEMA_VERSION, type VillageSaveData } from "./storage.ts";
+import { computeDiffPropOverrides, SAVE_SCHEMA_VERSION, type VillageSaveData } from "./storage.ts";
 import {
   BUILDING_DEFS,
   DEFAULT_ISLAND_CONFIG,
@@ -254,6 +264,10 @@ export class VillageSimulation {
 
   public onStateChanged: (() => void) | null = null;
   public onAtmosphereChanged: ((tod: TimeOfDay, season: Season) => void) | null = null;
+  public onIslandChanged: (() => void) | null = null;
+  public onMilestoneUnlocked:
+    | ((event: { milestone: MilestoneDefinition; newTier: VillageTierDefinition | null }) => void)
+    | null = null;
 
   private scene: THREE.Scene;
   private world: IslandWorld;
@@ -293,6 +307,8 @@ export class VillageSimulation {
   private housingEmoteTimer = 0;
   private weatherSpawnTimer = 0;
   private seasonCycleTimer = 0;
+  private milestoneCheckTimer = 0;
+  private completedMilestones = new Set<string>();
   private undoStack: UndoEntry[] = [];
 
   // Scratch math objects & cached viewport size to avoid per-frame allocations
@@ -366,6 +382,7 @@ export class VillageSimulation {
     });
 
     this.setupStarterVillage();
+    this.evaluateMilestones(true);
   }
 
   private createParticleInstancedMesh(
@@ -712,6 +729,69 @@ export class VillageSimulation {
     this.resources.bread -= cost.bread ?? 0;
   }
 
+  public getProgressSnapshot(): VillageProgressSnapshot {
+    const buildingCounts: Partial<Record<BuildingKind, number>> = {};
+    let constructedBuildings = 0;
+    for (const b of this.buildings) {
+      if (!b.constructed) continue;
+      constructedBuildings += 1;
+      buildingCounts[b.kind] = (buildingCounts[b.kind] ?? 0) + 1;
+    }
+    return {
+      coziness: this.getCoziness(),
+      population: this.villagers.length,
+      constructedBuildings,
+      buildingCounts,
+      resources: { ...this.resources },
+    };
+  }
+
+  public getCompletedMilestones(): ReadonlySet<string> {
+    return this.completedMilestones;
+  }
+
+  public getVillageTier(): VillageTierDefinition {
+    return getTierForMilestoneCount(this.completedMilestones.size);
+  }
+
+  public isBuildingUnlocked(kind: BuildingKind): boolean {
+    const reqTier = BUILDING_DEFS[kind].unlockTier;
+    if (reqTier === undefined) return true;
+    return this.getVillageTier().tier >= reqTier;
+  }
+
+  public evaluateMilestones(silent = false): void {
+    const snap = this.getProgressSnapshot();
+    const prevTier = this.getVillageTier().tier;
+    const newlyUnlocked: MilestoneDefinition[] = [];
+
+    for (const m of VILLAGE_MILESTONES) {
+      if (this.completedMilestones.has(m.id)) continue;
+      if (m.evaluate(snap).done) {
+        this.completedMilestones.add(m.id);
+        newlyUnlocked.push(m);
+      }
+    }
+
+    if (newlyUnlocked.length === 0) return;
+
+    const nextTierDef = this.getVillageTier();
+    const leveledUp = nextTierDef.tier > prevTier;
+
+    if (!silent) {
+      this.audio.playMilestone();
+      for (let i = 0; i < newlyUnlocked.length; i++) {
+        const milestone = newlyUnlocked[i]!;
+        const isLast = i === newlyUnlocked.length - 1;
+        this.onMilestoneUnlocked?.({
+          milestone,
+          newTier: isLast && leveledUp ? nextTierDef : null,
+        });
+      }
+      this.onStateChanged?.();
+    }
+  }
+
   public canPlaceBuilding(
     kind: BuildingKind,
     gx: number,
@@ -723,6 +803,10 @@ export class VillageSimulation {
     if (tile.hasSteps) return { ok: false, reason: "Cannot build on stone steps" };
 
     const def = BUILDING_DEFS[kind];
+    if (def.unlockTier !== undefined && !this.isBuildingUnlocked(kind)) {
+      const reqTierName = VILLAGE_TIERS[def.unlockTier]?.name ?? `Tier ${def.unlockTier}`;
+      return { ok: false, reason: `Unlocks at ${reqTierName}` };
+    }
     if (def.unique && this.buildings.some((b) => b.kind === kind)) {
       return { ok: false, reason: "Already built" };
     }
@@ -796,6 +880,9 @@ export class VillageSimulation {
     }
     this.navVersion++;
     this.audio.playPlace();
+    if (def.buildTime === 0) {
+      this.evaluateMilestones();
+    }
     this.onStateChanged?.();
     return true;
   }
@@ -881,7 +968,15 @@ export class VillageSimulation {
     candidates.length = 0;
     for (const b of this.buildings) {
       if (!b.constructed) continue;
-      if (b.kind !== "lantern" && b.kind !== "tavern" && b.kind !== "town_hall") continue;
+      if (
+        b.kind !== "lantern" &&
+        b.kind !== "tavern" &&
+        b.kind !== "town_hall" &&
+        b.kind !== "bandstand" &&
+        b.kind !== "lighthouse"
+      ) {
+        continue;
+      }
       const dx = b.mesh.position.x - focusX;
       const dz = b.mesh.position.z - focusZ;
       candidates.push({ b, distSq: dx * dx + dz * dz });
@@ -905,6 +1000,10 @@ export class VillageSimulation {
         light.position.set(b.mesh.position.x + lx, b.mesh.position.y + 1.1, b.mesh.position.z + lz);
         light.color.setHex(0xffc66e);
         light.distance = 7.5;
+      } else if (b.kind === "lighthouse") {
+        light.position.set(b.mesh.position.x, b.mesh.position.y + 2.95, b.mesh.position.z);
+        light.color.setHex(0xffe08a);
+        light.distance = 13.0;
       } else {
         light.position.set(b.mesh.position.x, b.mesh.position.y + 1.5, b.mesh.position.z);
         light.color.setHex(0xffb357);
@@ -1095,6 +1194,7 @@ export class VillageSimulation {
         this.tryAssignWorker(other);
       }
     }
+    this.evaluateMilestones();
     this.onStateChanged?.();
   }
 
@@ -1176,6 +1276,7 @@ export class VillageSimulation {
         this.tryAssignWorker(other);
       }
     }
+    this.evaluateMilestones();
     this.onStateChanged?.();
     return true;
   }
@@ -1916,6 +2017,15 @@ export class VillageSimulation {
         b.bladesMesh.rotation.z -= simDt * 1.1;
       }
       animateBuildingUpgradeAccents(b, elapsed);
+      animateLandmarkVisuals(b, elapsed, this.timeOfDay);
+    }
+
+    if (simDt > 0) {
+      this.milestoneCheckTimer += dt;
+      if (this.milestoneCheckTimer >= 1.2) {
+        this.milestoneCheckTimer = 0;
+        this.evaluateMilestones();
+      }
     }
 
     this.updateBuildingAtmosphereTransitions(dt);
@@ -3532,7 +3642,6 @@ export class VillageSimulation {
 
   public exportSaveData(): VillageSaveData {
     const terrainOverrides: VillageSaveData["terrainOverrides"] = [];
-    const propOverrides: VillageSaveData["propOverrides"] = [];
 
     for (let gz = 0; gz < MAP_SIZE; gz++) {
       for (let gx = 0; gx < MAP_SIZE; gx++) {
@@ -3546,9 +3655,10 @@ export class VillageSimulation {
             cropStage: t.terrain === "farm" ? Number(t.cropStage.toFixed(2)) : undefined,
           });
         }
-        propOverrides.push({ gx, gz, prop: t.prop });
       }
     }
+
+    const propOverrides = computeDiffPropOverrides(this.world.tiles, this.world.layout);
 
     const buildings: VillageSaveData["buildings"] = this.buildings.map((b) => ({
       kind: b.kind,
@@ -3585,8 +3695,10 @@ export class VillageSimulation {
       resources: { ...this.resources },
       terrainOverrides,
       propOverrides,
+      propOverridesMode: "diff",
       buildings,
       villagers,
+      completedMilestones: Array.from(this.completedMilestones),
     };
   }
 
@@ -3636,6 +3748,8 @@ export class VillageSimulation {
     this.walkableComponentsNavVersion = -1;
     this.selectedBuildingId = null;
     this.selectedVillagerId = null;
+    this.completedMilestones.clear();
+    this.milestoneCheckTimer = 0;
     this.undoStack = [];
   }
 
@@ -3648,7 +3762,9 @@ export class VillageSimulation {
     this.autoSeason = false;
     this.world.setSeason(this.season);
     this.setupStarterVillage();
+    this.evaluateMilestones(true);
     this.navVersion++;
+    this.onIslandChanged?.();
     this.onAtmosphereChanged?.(this.timeOfDay, this.season);
     this.onStateChanged?.();
   }
@@ -3671,7 +3787,10 @@ export class VillageSimulation {
     this.autoSeason = data.autoSeason;
     this.world.setSeason(this.season);
 
-    // Reset all land tiles to plain grass before applying saved overrides
+    // Reset all land tiles to plain grass before applying saved overrides.
+    // For diff-compressed saves, keep the deterministic seed baseline props and apply only diffs;
+    // for legacy v1 full saves, clear baseline props first when propOverrides is non-empty.
+    const isDiffPropMode = data.propOverridesMode === "diff";
     for (let gz = 0; gz < MAP_SIZE; gz++) {
       for (let gx = 0; gx < MAP_SIZE; gx++) {
         const t = this.world.getTile(gx, gz);
@@ -3679,7 +3798,7 @@ export class VillageSimulation {
         if (t.terrain !== "grass") {
           this.world.setTileTerrain(gx, gz, "grass");
         }
-        if (data.propOverrides.length > 0 && t.prop !== null) {
+        if (!isDiffPropMode && data.propOverrides.length > 0 && t.prop !== null) {
           this.world.setTileProp(gx, gz, null);
         }
       }
@@ -3778,8 +3897,18 @@ export class VillageSimulation {
       }
     }
 
+    if (data.completedMilestones) {
+      for (const id of data.completedMilestones) {
+        if (VALID_MILESTONE_IDS.has(id)) {
+          this.completedMilestones.add(id);
+        }
+      }
+    }
+    this.evaluateMilestones(true);
+
     this.syncWaterPilings();
     this.navVersion++;
+    this.onIslandChanged?.();
     this.onAtmosphereChanged?.(this.timeOfDay, this.season);
     this.onStateChanged?.();
   }
