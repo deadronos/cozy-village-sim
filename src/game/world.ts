@@ -150,6 +150,10 @@ export class IslandWorld {
   private waterFieldTex: THREE.DataTexture;
   private waterShader: WaterShaderHandle;
   private lastPilings: Array<{ x: number; z: number }> = [];
+  private waterLandDist = new Float32Array(WATER_FIELD_RES * WATER_FIELD_RES);
+  private waterPilingDist = new Float32Array(WATER_FIELD_RES * WATER_FIELD_RES);
+  private waterRiverRaw = new Float32Array(WATER_FIELD_RES * WATER_FIELD_RES);
+  private waterRiverBlur = new Float32Array(WATER_FIELD_RES * WATER_FIELD_RES);
 
   private terrainPool: TileInstancePool;
   private pathStonesPool: TileInstancePool;
@@ -171,6 +175,10 @@ export class IslandWorld {
   private tmpQuat = new THREE.Quaternion();
   private tmpScale = new THREE.Vector3();
   private tmpAxis = new THREE.Vector3(0, 1, 0);
+  private tmpCropColor = new THREE.Color();
+  private tmpSproutColor = new THREE.Color(0x67b848);
+  private tmpRipeningColor = new THREE.Color(0xc4cc4b);
+  private tmpHarvestColor = new THREE.Color(0xf2c244);
 
   constructor(
     scene: THREE.Scene,
@@ -338,7 +346,7 @@ export class IslandWorld {
     this.generateIsland(initialConfig);
   }
 
-  private composeMatrix(
+  private composeMatrixScratch(
     x: number,
     y: number,
     z: number,
@@ -350,7 +358,19 @@ export class IslandWorld {
     this.tmpPos.set(x, y, z);
     this.tmpQuat.setFromAxisAngle(this.tmpAxis, rotY);
     this.tmpScale.set(sx, sy, sz);
-    return this.tmpMat.compose(this.tmpPos, this.tmpQuat, this.tmpScale).clone();
+    return this.tmpMat.compose(this.tmpPos, this.tmpQuat, this.tmpScale);
+  }
+
+  private composeMatrix(
+    x: number,
+    y: number,
+    z: number,
+    rotY: number,
+    sx: number,
+    sy: number,
+    sz: number,
+  ): THREE.Matrix4 {
+    return this.composeMatrixScratch(x, y, z, rotY, sx, sy, sz).clone();
   }
 
   public gridToWorld(gx: number, gz: number): THREE.Vector3 {
@@ -466,18 +486,22 @@ export class IslandWorld {
     return new THREE.Color(0xffffff);
   }
 
-  private computeCropColor(cropStage: number, gx: number, gz: number): THREE.Color {
+  private computeCropColor(
+    cropStage: number,
+    gx: number,
+    gz: number,
+    out: THREE.Color = new THREE.Color(),
+  ): THREE.Color {
     const t = THREE.MathUtils.clamp((cropStage - 0.25) / 0.75, 0, 1);
-    const sprout = new THREE.Color(0x67b848);
-    const ripening = new THREE.Color(0xc4cc4b);
-    const harvestGold = new THREE.Color(0xf2c244);
-
-    const color =
-      t < 0.5 ? sprout.lerp(ripening, t * 2) : ripening.lerp(harvestGold, (t - 0.5) * 2);
+    if (t < 0.5) {
+      out.copy(this.tmpSproutColor).lerp(this.tmpRipeningColor, t * 2);
+    } else {
+      out.copy(this.tmpRipeningColor).lerp(this.tmpHarvestColor, (t - 0.5) * 2);
+    }
 
     const jitter = (deterministicTileNoise(this.config.seed, gx + 19, gz + 37) - 0.5) * 0.045;
-    color.offsetHSL(0, 0, jitter);
-    return color;
+    out.offsetHSL(0, 0, jitter);
+    return out;
   }
 
   private rebuildAllPools(): void {
@@ -700,17 +724,19 @@ export class IslandWorld {
 
   public updateCropVisual(tile: GridTile): void {
     if (tile.terrain !== "farm") return;
-    const pos = this.gridToWorld(tile.gx, tile.gz);
+    const half = (MAP_SIZE - 1) / 2;
+    const wx = (tile.gx - half) * TILE_SIZE;
+    const wz = (tile.gz - half) * TILE_SIZE;
     const s = THREE.MathUtils.lerp(0.25, 1.1, tile.cropStage);
     this.wheatPool.updateMatrix(
       tile.gx,
       tile.gz,
-      this.composeMatrix(pos.x, tile.elevation, pos.z, 0, 1, s, 1),
+      this.composeMatrixScratch(wx, tile.elevation, wz, 0, 1, s, 1),
     );
     this.wheatPool.updateColor(
       tile.gx,
       tile.gz,
-      this.computeCropColor(tile.cropStage, tile.gx, tile.gz),
+      this.computeCropColor(tile.cropStage, tile.gx, tile.gz, this.tmpCropColor),
     );
   }
 
@@ -750,10 +776,14 @@ export class IslandWorld {
   public updateWaterField(pilings: Array<{ x: number; z: number }> = this.lastPilings): void {
     this.lastPilings = pilings;
     const total = WATER_FIELD_RES * WATER_FIELD_RES;
-    const landDist = new Float32Array(total).fill(1e6);
-    const pilingDist = new Float32Array(total).fill(1e6);
-    const riverRaw = new Float32Array(total);
-    const riverBlur = new Float32Array(total);
+    const landDist = this.waterLandDist;
+    const pilingDist = this.waterPilingDist;
+    const riverRaw = this.waterRiverRaw;
+    const riverBlur = this.waterRiverBlur;
+    landDist.fill(1e6);
+    pilingDist.fill(1e6);
+    riverRaw.fill(0);
+    riverBlur.fill(0);
 
     for (let iz = 0; iz < WATER_FIELD_RES; iz++) {
       const wz = ((iz + 0.5) / WATER_FIELD_RES - 0.5) * WATER_FIELD_SIZE;

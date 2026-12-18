@@ -150,7 +150,7 @@ async function bootstrap(): Promise<void> {
   };
 
   sim.onStateChanged = () => {
-    if (!hud.isModalOpen && !hud.photoMode) hud.render();
+    if (!hud.isModalOpen && !hud.photoMode) hud.syncState();
   };
 
   // Restore shared village (#village=...), shared map seed (#seed=...), or local autosave on startup
@@ -263,7 +263,7 @@ async function bootstrap(): Promise<void> {
     if (tile?.buildingId) {
       sim.selectedBuildingId = tile.buildingId;
       sim.selectedVillagerId = null;
-      hud.render();
+      hud.syncInspector();
       return;
     }
 
@@ -272,13 +272,13 @@ async function bootstrap(): Promise<void> {
     if (nearestVillager) {
       sim.selectedVillagerId = nearestVillager.id;
       sim.selectedBuildingId = null;
-      hud.render();
+      hud.syncInspector();
       return;
     }
 
     sim.selectedBuildingId = null;
     sim.selectedVillagerId = null;
-    hud.render();
+    hud.syncInspector();
   };
 
   canvas.addEventListener("pointermove", (ev) => {
@@ -331,7 +331,7 @@ async function bootstrap(): Promise<void> {
       hud.setTool({ category: "select" });
       sim.selectedBuildingId = null;
       sim.selectedVillagerId = null;
-      hud.render();
+      hud.syncInspector();
       return;
     }
 

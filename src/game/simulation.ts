@@ -76,18 +76,29 @@ const CHAT_PAIRS: readonly [string, string][] = [
 ];
 
 interface Particle {
-  mesh: THREE.Mesh;
+  x: number;
+  y: number;
+  z: number;
   vx: number;
   vy: number;
   vz: number;
+  color: number;
+  isSmoke: boolean;
   life: number;
   maxLife: number;
 }
 
 interface WeatherParticle {
-  mesh: THREE.Mesh;
-  material: THREE.MeshStandardMaterial;
   kind: "firefly" | "fall";
+  x: number;
+  y: number;
+  z: number;
+  rotX: number;
+  rotY: number;
+  scaleX: number;
+  scaleY: number;
+  scaleZ: number;
+  color: number;
   vx: number;
   vy: number;
   vz: number;
@@ -97,9 +108,13 @@ interface WeatherParticle {
   bobFreq: number;
   life: number;
   maxLife: number;
-  baseEmissive: number;
   fadeOut: number;
 }
+
+const MAX_OPAQUE_PARTICLES = 256;
+const MAX_SMOKE_PARTICLES = 128;
+const MAX_FIREFLY_PARTICLES = 64;
+const POINT_LIGHT_POOL_SIZE = 8;
 
 const CHIMNEY_OFFSETS: Partial<
   Record<BuildingKind, { x: number; y: number; z: number; color: number }>
@@ -209,16 +224,39 @@ export class VillageSimulation {
   private festivalParticleTimer = 0;
   private walkableComponents: Int32Array | null = null;
   private walkableComponentsNavVersion = -1;
+  private buildingsById = new Map<string, BuildingInstance>();
+  private villagersById = new Map<string, VillagerInstance>();
+  private growingFarms = new Set<GridTile>();
+  private regrowingStumps = new Set<GridTile>();
+  private lastUploadedCropStage = new Map<GridTile, number>();
   private claimedTiles = new Map<string, string>();
   private popups: FloatingPopup[] = [];
   private emotes: EmoteBubble[] = [];
   private particles: Particle[] = [];
   private weatherParticles: WeatherParticle[] = [];
   private particleGeo = new THREE.BoxGeometry(0.12, 0.12, 0.12);
+  private opaqueParticlePool: THREE.InstancedMesh;
+  private smokeParticlePool: THREE.InstancedMesh;
+  private fireflyParticlePool: THREE.InstancedMesh;
+  private pointLightPool: THREE.PointLight[] = [];
+  private lightCandidates: Array<{ b: BuildingInstance; distSq: number }> = [];
   private smokeTimer = 0;
   private housingEmoteTimer = 0;
   private weatherSpawnTimer = 0;
   private seasonCycleTimer = 0;
+
+  // Scratch math objects & cached viewport size to avoid per-frame allocations
+  private tmpProjVec = new THREE.Vector3();
+  private tmpCamForward = new THREE.Vector3();
+  private tmpAtmosColor = new THREE.Color();
+  private tmpPartPos = new THREE.Vector3();
+  private tmpPartScale = new THREE.Vector3();
+  private tmpPartEuler = new THREE.Euler();
+  private tmpPartQuat = new THREE.Quaternion();
+  private tmpPartMat = new THREE.Matrix4();
+  private tmpPartColor = new THREE.Color();
+  private viewportWidth = window.innerWidth;
+  private viewportHeight = window.innerHeight;
 
   constructor(
     scene: THREE.Scene,
@@ -233,7 +271,99 @@ export class VillageSimulation {
     this.audio = audio;
     this.floatingLayer = floatingLayer;
 
+    // Pooled InstancedMeshes for particles & seasonal weather (no per-particle material leaks)
+    this.opaqueParticlePool = this.createParticleInstancedMesh(
+      new THREE.MeshStandardMaterial({
+        color: 0xffffff,
+        roughness: 0.85,
+        flatShading: true,
+      }),
+      MAX_OPAQUE_PARTICLES,
+    );
+    this.smokeParticlePool = this.createParticleInstancedMesh(
+      new THREE.MeshStandardMaterial({
+        color: 0xffffff,
+        roughness: 0.9,
+        flatShading: true,
+        transparent: true,
+        opacity: 0.65,
+        depthWrite: false,
+      }),
+      MAX_SMOKE_PARTICLES,
+    );
+    this.fireflyParticlePool = this.createParticleInstancedMesh(
+      new THREE.MeshBasicMaterial({
+        color: 0xffffff,
+        transparent: true,
+        opacity: 0.95,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+      }),
+      MAX_FIREFLY_PARTICLES,
+    );
+
+    // Fixed PointLight pool dynamically assigned to nearest light-emitting buildings
+    for (let i = 0; i < POINT_LIGHT_POOL_SIZE; i++) {
+      const light = new THREE.PointLight(0xffc66e, 0, 8.5, 1.8);
+      light.visible = false;
+      this.scene.add(light);
+      this.pointLightPool.push(light);
+    }
+
+    window.addEventListener("resize", () => {
+      this.viewportWidth = window.innerWidth;
+      this.viewportHeight = window.innerHeight;
+    });
+
     this.setupStarterVillage();
+  }
+
+  private createParticleInstancedMesh(
+    material: THREE.Material,
+    capacity: number,
+  ): THREE.InstancedMesh {
+    const mesh = new THREE.InstancedMesh(this.particleGeo, material, capacity);
+    mesh.frustumCulled = false;
+    mesh.castShadow = false;
+    mesh.receiveShadow = false;
+    mesh.count = 0;
+    mesh.visible = false;
+    // Initialize instanceColor up front before WebGPU pipeline compilation
+    mesh.setColorAt(0, this.tmpPartColor.setHex(0xffffff));
+    if (mesh.instanceColor) {
+      mesh.instanceColor.needsUpdate = true;
+    }
+    this.scene.add(mesh);
+    return mesh;
+  }
+
+  public getBuildingById(id: string): BuildingInstance | undefined {
+    return this.buildingsById.get(id);
+  }
+
+  public getVillagerById(id: string): VillagerInstance | undefined {
+    return this.villagersById.get(id);
+  }
+
+  private trackFarmTile(tile: GridTile): void {
+    if (tile.terrain === "farm" && tile.cropStage < 1) {
+      this.growingFarms.add(tile);
+    } else {
+      this.growingFarms.delete(tile);
+    }
+  }
+
+  private uploadCropVisual(tile: GridTile, force = false): void {
+    const prev = this.lastUploadedCropStage.get(tile);
+    if (
+      force ||
+      prev === undefined ||
+      tile.cropStage >= 1 ||
+      Math.abs(tile.cropStage - prev) >= 0.03
+    ) {
+      this.world.updateCropVisual(tile);
+      this.lastUploadedCropStage.set(tile, tile.cropStage);
+    }
   }
 
   public getIslandConfig(): IslandConfig {
@@ -274,12 +404,15 @@ export class VillageSimulation {
     // Place starter farmfields nearby so players see wheat right away
     starterFarms.forEach((f, idx) => {
       this.world.setTileTerrain(f.gx, f.gz, "farm");
-      if (idx === 0) {
-        const t = this.world.getTile(f.gx, f.gz);
-        if (t) {
+      const t = this.world.getTile(f.gx, f.gz);
+      if (t) {
+        if (idx === 0) {
           t.cropStage = 0.85;
-          this.world.updateCropVisual(t);
+          this.uploadCropVisual(t, true);
+        } else {
+          this.lastUploadedCropStage.set(t, t.cropStage);
         }
+        this.trackFarmTile(t);
       }
     });
 
@@ -420,10 +553,9 @@ export class VillageSimulation {
     this.festivalTimer = VillageSimulation.FESTIVAL_DURATION;
     this.festivalParticleTimer = 0;
 
+    const requestedVenue = venueBuildingId ? this.buildingsById.get(venueBuildingId) : undefined;
     const venue =
-      (venueBuildingId
-        ? this.buildings.find((b) => b.id === venueBuildingId && b.constructed)
-        : undefined) ??
+      (requestedVenue?.constructed ? requestedVenue : undefined) ??
       this.buildings.find((b) => b.kind === "tavern" && b.constructed) ??
       this.buildings.find((b) => b.kind === "town_hall" && b.constructed);
 
@@ -586,6 +718,7 @@ export class VillageSimulation {
       this.world.setTileProp(gx, gz, null);
     } else if (tile?.prop === "stump") {
       this.plantedTreeTiles.delete(tileKey);
+      this.regrowingStumps.delete(tile);
       this.world.setTileProp(gx, gz, null);
     }
 
@@ -620,11 +753,6 @@ export class VillageSimulation {
     mesh.userData = { buildingId: id };
     this.scene.add(mesh);
 
-    let light: THREE.PointLight | undefined;
-    if (constructed && (kind === "lantern" || kind === "tavern" || kind === "town_hall")) {
-      light = this.attachBuildingLight(mesh, kind);
-    }
-
     const inst: BuildingInstance = {
       id,
       kind,
@@ -636,7 +764,6 @@ export class VillageSimulation {
       level: 1,
       mesh,
       bladesMesh,
-      light,
       workerId: null,
       popAnim: 0,
     };
@@ -650,6 +777,7 @@ export class VillageSimulation {
       }
     }
     this.buildings.push(inst);
+    this.buildingsById.set(id, inst);
 
     if (constructed && !skipAutoAssign) {
       this.tryAssignWorker(inst);
@@ -657,13 +785,73 @@ export class VillageSimulation {
     return inst;
   }
 
-  private attachBuildingLight(mesh: THREE.Object3D, kind: BuildingKind): THREE.PointLight {
-    const color = kind === "lantern" ? 0xffc66e : 0xffb357;
-    const distance = kind === "lantern" ? 7.5 : 9.0;
-    const light = new THREE.PointLight(color, 0, distance, 1.8);
-    light.position.set(kind === "lantern" ? 0.25 : 0, kind === "lantern" ? 1.1 : 1.5, 0);
-    mesh.add(light);
-    return light;
+  private updatePooledPointLights(dt: number, camera: THREE.Camera): void {
+    const blend = 1 - Math.exp(-dt * 3.4);
+
+    if (this.timeOfDay === "morning") {
+      for (const light of this.pointLightPool) {
+        if (!light.visible) continue;
+        if (light.intensity > 0.005) {
+          light.intensity = THREE.MathUtils.lerp(light.intensity, 0, blend);
+        } else {
+          light.intensity = 0;
+          light.visible = false;
+        }
+      }
+      return;
+    }
+
+    // Focus point where camera is looking on the y=0 island plane
+    camera.getWorldDirection(this.tmpCamForward);
+    let focusX = camera.position.x;
+    let focusZ = camera.position.z;
+    if (this.tmpCamForward.y < -0.05) {
+      const t = -camera.position.y / this.tmpCamForward.y;
+      focusX = camera.position.x + this.tmpCamForward.x * t;
+      focusZ = camera.position.z + this.tmpCamForward.z * t;
+    }
+
+    const candidates = this.lightCandidates;
+    candidates.length = 0;
+    for (const b of this.buildings) {
+      if (!b.constructed) continue;
+      if (b.kind !== "lantern" && b.kind !== "tavern" && b.kind !== "town_hall") continue;
+      const dx = b.mesh.position.x - focusX;
+      const dz = b.mesh.position.z - focusZ;
+      candidates.push({ b, distSq: dx * dx + dz * dz });
+    }
+    candidates.sort((a, b) => a.distSq - b.distSq);
+
+    const activeCount = Math.min(POINT_LIGHT_POOL_SIZE, candidates.length);
+    for (let i = 0; i < POINT_LIGHT_POOL_SIZE; i++) {
+      const light = this.pointLightPool[i]!;
+      if (i >= activeCount) {
+        light.intensity = 0;
+        light.visible = false;
+        continue;
+      }
+      const b = candidates[i]!.b;
+      const isLantern = b.kind === "lantern";
+      if (isLantern) {
+        const angle = b.rotation * (Math.PI / 2);
+        const lx = 0.25 * Math.cos(angle);
+        const lz = -0.25 * Math.sin(angle);
+        light.position.set(b.mesh.position.x + lx, b.mesh.position.y + 1.1, b.mesh.position.z + lz);
+        light.color.setHex(0xffc66e);
+        light.distance = 7.5;
+      } else {
+        light.position.set(b.mesh.position.x, b.mesh.position.y + 1.5, b.mesh.position.z);
+        light.color.setHex(0xffb357);
+        light.distance = 9.0;
+      }
+      const target = this.getTargetBuildingLightIntensity(b);
+      if (Math.abs(light.intensity - target) > 0.004) {
+        light.intensity = THREE.MathUtils.lerp(light.intensity, target, blend);
+      } else {
+        light.intensity = target;
+      }
+      light.visible = light.intensity > 0.004;
+    }
   }
 
   public setTimeOfDay(tod: TimeOfDay): void {
@@ -698,15 +886,7 @@ export class VillageSimulation {
 
   private applyAtmosphereToBuilding(b: BuildingInstance, immediate = true): void {
     const isWinter = this.season === "winter";
-    const targetLight = this.getTargetBuildingLightIntensity(b);
     const targetEmissive = this.getTargetGlowEmissive();
-
-    if (b.light) {
-      b.light.userData["targetIntensity"] = targetLight;
-      if (immediate) {
-        b.light.intensity = targetLight;
-      }
-    }
 
     b.mesh.traverse((child) => {
       if (!(child instanceof THREE.Mesh)) return;
@@ -761,17 +941,8 @@ export class VillageSimulation {
 
   private updateBuildingAtmosphereTransitions(dt: number): void {
     const blend = 1 - Math.exp(-dt * 3.4);
-    const tmpColor = new THREE.Color();
+    const tmpColor = this.tmpAtmosColor;
     for (const b of this.buildings) {
-      if (b.light) {
-        const target = b.light.userData["targetIntensity"] as number | undefined;
-        if (target !== undefined && Math.abs(b.light.intensity - target) > 0.004) {
-          b.light.intensity = THREE.MathUtils.lerp(b.light.intensity, target, blend);
-        } else if (target !== undefined) {
-          b.light.intensity = target;
-        }
-      }
-
       b.mesh.traverse((child) => {
         if (!(child instanceof THREE.Mesh)) return;
         const m = child.material as THREE.MeshStandardMaterial;
@@ -837,9 +1008,6 @@ export class VillageSimulation {
     this.scene.add(mesh);
     b.mesh = mesh;
     b.bladesMesh = bladesMesh;
-    if (b.kind === "lantern" || b.kind === "tavern" || b.kind === "town_hall") {
-      b.light = this.attachBuildingLight(mesh, b.kind);
-    }
     if (b.kind === "bridge") {
       const tile = this.world.getTile(b.gx, b.gz);
       if (tile) tile.hasBridge = true;
@@ -909,7 +1077,7 @@ export class VillageSimulation {
   }
 
   public upgradeBuilding(buildingId: string): boolean {
-    const b = this.buildings.find((x) => x.id === buildingId);
+    const b = this.buildingsById.get(buildingId);
     if (!b || !b.constructed || b.level >= 3) return false;
     const def = BUILDING_DEFS[b.kind];
     if (def.decor || def.walkable) return false;
@@ -960,6 +1128,7 @@ export class VillageSimulation {
       tile.buildingId = null;
       tile.hasBridge = false;
       this.buildings.splice(idx, 1);
+      this.buildingsById.delete(b.id);
 
       // Remove associated villager
       if (b.workerId) {
@@ -969,6 +1138,7 @@ export class VillageSimulation {
           this.scene.remove(this.villagers[vIdx]!.mesh);
           this.villagers.splice(vIdx, 1);
         }
+        this.villagersById.delete(b.workerId);
         if (this.selectedVillagerId === b.workerId) this.selectedVillagerId = null;
       }
       if (this.selectedBuildingId === b.id) this.selectedBuildingId = null;
@@ -1015,6 +1185,7 @@ export class VillageSimulation {
 
     if (tile.prop) {
       this.plantedTreeTiles.delete(this.tileKey(gx, gz));
+      this.regrowingStumps.delete(tile);
       this.world.setTileProp(gx, gz, null);
       this.releaseTileClaimAt(gx, gz);
       this.navVersion++;
@@ -1026,6 +1197,8 @@ export class VillageSimulation {
       !tile.hasSteps &&
       (tile.terrain === "path" || tile.terrain === "farm" || tile.terrain === "meadow")
     ) {
+      this.growingFarms.delete(tile);
+      this.lastUploadedCropStage.delete(tile);
       this.world.setTileTerrain(gx, gz, "grass");
       this.releaseTileClaimAt(gx, gz);
       this.navVersion++;
@@ -1051,6 +1224,8 @@ export class VillageSimulation {
     if (paint === "tree") {
       if (tile.prop) return false;
       if (tile.terrain !== "grass" && tile.terrain !== "meadow") {
+        this.growingFarms.delete(tile);
+        this.lastUploadedCropStage.delete(tile);
         this.world.setTileTerrain(gx, gz, "grass");
       }
       this.world.setTileProp(gx, gz, Math.random() < 0.5 ? "tree_pine" : "tree_oak");
@@ -1063,10 +1238,18 @@ export class VillageSimulation {
     if (tile.terrain === paint) return false;
     if (tile.prop) {
       this.plantedTreeTiles.delete(this.tileKey(gx, gz));
+      this.regrowingStumps.delete(tile);
       this.world.setTileProp(gx, gz, null);
     }
     this.releaseTileClaimAt(gx, gz);
     this.world.setTileTerrain(gx, gz, paint);
+    if (paint === "farm") {
+      this.lastUploadedCropStage.set(tile, tile.cropStage);
+      this.trackFarmTile(tile);
+    } else {
+      this.growingFarms.delete(tile);
+      this.lastUploadedCropStage.delete(tile);
+    }
     this.navVersion++;
     this.audio.playPaint();
     this.onStateChanged?.();
@@ -1164,6 +1347,7 @@ export class VillageSimulation {
 
     b.workerId = id;
     this.villagers.push(villager);
+    this.villagersById.set(id, villager);
     const homePos = this.world.gridToWorld(b.gx, b.gz);
     const homeElev = this.world.getTile(b.gx, b.gz)?.elevation ?? 0;
     this.spawnPopup(
@@ -1300,8 +1484,12 @@ export class VillageSimulation {
     }
     if (v.state === "moving") {
       if (v.taskKind === "social") {
-        const hub = this.buildings.find((b) => b.id === v.socialHubId && b.constructed);
-        if (hub && this.setVillagerDestination(v, hub.gx, hub.gz, { goalAdjacent: true })) {
+        const hub = v.socialHubId ? this.buildingsById.get(v.socialHubId) : undefined;
+        if (
+          hub &&
+          hub.constructed &&
+          this.setVillagerDestination(v, hub.gx, hub.gz, { goalAdjacent: true })
+        ) {
           return;
         }
         v.taskKind = "work";
@@ -1311,8 +1499,12 @@ export class VillageSimulation {
         return;
       }
       if (v.targetBuildingId) {
-        const site = this.buildings.find((b) => b.id === v.targetBuildingId && !b.constructed);
-        if (site && this.setVillagerDestination(v, site.gx, site.gz, { goalAdjacent: true })) {
+        const site = this.buildingsById.get(v.targetBuildingId);
+        if (
+          site &&
+          !site.constructed &&
+          this.setVillagerDestination(v, site.gx, site.gz, { goalAdjacent: true })
+        ) {
           return;
         }
         v.targetBuildingId = null;
@@ -1368,6 +1560,7 @@ export class VillageSimulation {
     }
 
     this.updateBuildingAtmosphereTransitions(dt);
+    this.updatePooledPointLights(dt, camera);
 
     // Gentle chimney smoke from cottages, town hall, smithy, bakery & tavern (rotated with building)
     this.smokeTimer += simDt;
@@ -1404,21 +1597,27 @@ export class VillageSimulation {
       this.updateUpkeepAndFestival(simDt);
 
       const cropGrowthMult = SEASON_META[this.season].cropGrowthMult;
-      for (let gz = 0; gz < MAP_SIZE; gz++) {
-        for (let gx = 0; gx < MAP_SIZE; gx++) {
-          const tile = this.world.getTile(gx, gz);
-          if (!tile) continue;
-          if (tile.terrain === "farm" && tile.cropStage < 1) {
-            tile.cropStage = Math.min(1, tile.cropStage + simDt * 0.055 * cropGrowthMult);
-            this.world.updateCropVisual(tile);
-          }
-          if (tile.prop === "stump") {
-            tile.regrowTimer += simDt;
-            if (tile.regrowTimer > 28) {
-              tile.regrowTimer = 0;
-              this.world.setTileProp(gx, gz, Math.random() < 0.5 ? "tree_pine" : "tree_oak");
-            }
-          }
+      for (const tile of this.growingFarms) {
+        if (tile.terrain !== "farm" || tile.cropStage >= 1) {
+          this.growingFarms.delete(tile);
+          continue;
+        }
+        tile.cropStage = Math.min(1, tile.cropStage + simDt * 0.055 * cropGrowthMult);
+        this.uploadCropVisual(tile);
+        if (tile.cropStage >= 1) {
+          this.growingFarms.delete(tile);
+        }
+      }
+      for (const tile of this.regrowingStumps) {
+        if (tile.prop !== "stump") {
+          this.regrowingStumps.delete(tile);
+          continue;
+        }
+        tile.regrowTimer += simDt;
+        if (tile.regrowTimer > 28) {
+          tile.regrowTimer = 0;
+          this.regrowingStumps.delete(tile);
+          this.world.setTileProp(tile.gx, tile.gz, Math.random() < 0.5 ? "tree_pine" : "tree_oak");
         }
       }
 
@@ -1435,9 +1634,10 @@ export class VillageSimulation {
       this.updateHousingWaitEmotes(simDt);
     }
 
-    // Update particles, seasonal weather, floating popups & cozy emote bubbles
+    // Update pooled particles, seasonal weather, floating popups & cozy emote bubbles
     this.updateParticles(dt);
     this.updateWeatherParticles(dt, elapsed);
+    this.syncParticlePools(elapsed);
     this.updatePopups(dt, camera);
     this.updateEmotes(dt, camera);
   }
@@ -1582,19 +1782,7 @@ export class VillageSimulation {
                   ? 0xf9b8d0
                   : 0xffe4ec
                 : 0xffe97a;
-        const baseEmissive = isFirefly ? 2.4 : 0;
-        const mat = new THREE.MeshStandardMaterial({
-          color,
-          roughness: 0.7,
-          emissive: isFirefly ? 0xffdd55 : 0x000000,
-          emissiveIntensity: baseEmissive,
-          transparent: true,
-          opacity: isFirefly ? 0.01 : 0.92,
-          depthWrite: !isFirefly,
-        });
-        const m = new THREE.Mesh(this.particleGeo, mat);
         const s = this.season === "winter" ? 0.75 : isFirefly ? 0.52 : 0.85;
-        m.scale.set(s, isFirefly ? s : s * 0.45, s);
         const sx = (Math.random() - 0.5) * 34;
         const sz = (Math.random() - 0.5) * 34;
         const spawnGrid = this.world.worldToGrid(sx, sz);
@@ -1602,12 +1790,17 @@ export class VillageSimulation {
           ? (this.world.getTile(spawnGrid.gx, spawnGrid.gz)?.elevation ?? 0)
           : 0;
         const baseY = isFirefly ? groundY + 1.05 + Math.random() * 0.85 : 11 + Math.random() * 4;
-        m.position.set(sx, baseY, sz);
-        this.scene.add(m);
         this.weatherParticles.push({
-          mesh: m,
-          material: mat,
           kind: isFirefly ? "firefly" : "fall",
+          x: sx,
+          y: baseY,
+          z: sz,
+          rotX: 0,
+          rotY: Math.random() * Math.PI * 2,
+          scaleX: s,
+          scaleY: isFirefly ? s : s * 0.45,
+          scaleZ: s,
+          color,
           vx: isFirefly ? (Math.random() - 0.5) * 0.42 : 0.4 + Math.random() * 0.6,
           vy: isFirefly ? 0 : -(0.9 + Math.random() * 0.7),
           vz: isFirefly ? (Math.random() - 0.5) * 0.42 : 0.2 + Math.random() * 0.4,
@@ -1617,7 +1810,6 @@ export class VillageSimulation {
           bobFreq: isFirefly ? 1.5 + Math.random() * 0.9 : 0,
           life: 0,
           maxLife: isFirefly ? 5.5 + Math.random() * 4.5 : 18,
-          baseEmissive,
           fadeOut: 1,
         });
       }
@@ -1636,37 +1828,22 @@ export class VillageSimulation {
 
       if (wp.kind === "firefly") {
         // Gentle horizontal wandering + sinusoidal vertical hover around y = 0.8..2.2 above ground
-        wp.mesh.position.x += (wp.vx + Math.sin(elapsed * 1.3 + wp.phase) * 0.35) * dt;
-        wp.mesh.position.z += (wp.vz + Math.cos(elapsed * 1.1 + wp.phase) * 0.3) * dt;
-        wp.mesh.position.y = wp.baseY + Math.sin(elapsed * wp.bobFreq + wp.phase) * wp.bobAmp;
-        wp.mesh.rotation.y += dt * 1.2;
-
-        const fadeIn = Math.min(1, wp.life / 1.0);
-        const lifeFadeOut = Math.min(1, Math.max(0, (wp.maxLife - wp.life) / 1.2));
-        const twinkle = 0.68 + 0.32 * Math.sin(elapsed * 3.6 + wp.phase);
-        const alpha = fadeIn * lifeFadeOut * wp.fadeOut;
-        wp.material.opacity = alpha * 0.95;
-        wp.material.emissiveIntensity = wp.baseEmissive * twinkle * alpha;
+        wp.x += (wp.vx + Math.sin(elapsed * 1.3 + wp.phase) * 0.35) * dt;
+        wp.z += (wp.vz + Math.cos(elapsed * 1.1 + wp.phase) * 0.3) * dt;
+        wp.y = wp.baseY + Math.sin(elapsed * wp.bobFreq + wp.phase) * wp.bobAmp;
+        wp.rotY += dt * 1.2;
 
         if (wp.life >= wp.maxLife || wp.fadeOut <= 0.01) {
-          this.scene.remove(wp.mesh);
-          wp.material.dispose();
           this.weatherParticles.splice(i, 1);
         }
       } else {
-        wp.mesh.position.x += (wp.vx + Math.sin(elapsed * 1.8 + wp.phase) * 0.35) * dt;
-        wp.mesh.position.y += wp.vy * dt;
-        wp.mesh.position.z += (wp.vz + Math.cos(elapsed * 1.5 + wp.phase) * 0.25) * dt;
-        wp.mesh.rotation.y += dt * 1.4;
-        wp.mesh.rotation.x += dt * 0.8;
+        wp.x += (wp.vx + Math.sin(elapsed * 1.8 + wp.phase) * 0.35) * dt;
+        wp.y += wp.vy * dt;
+        wp.z += (wp.vz + Math.cos(elapsed * 1.5 + wp.phase) * 0.25) * dt;
+        wp.rotY += dt * 1.4;
+        wp.rotX += dt * 0.8;
 
-        // Smooth fade-out as falling snow/leaves/petals approach the ground
-        const groundFade = THREE.MathUtils.clamp((wp.mesh.position.y + 0.15) / 1.35, 0, 1);
-        wp.material.opacity = 0.92 * groundFade * wp.fadeOut;
-
-        if (wp.mesh.position.y < -0.15 || wp.fadeOut <= 0.01) {
-          this.scene.remove(wp.mesh);
-          wp.material.dispose();
+        if (wp.y < -0.15 || wp.fadeOut <= 0.01) {
           this.weatherParticles.splice(i, 1);
         }
       }
@@ -1852,7 +2029,7 @@ export class VillageSimulation {
   }
 
   private updateVillager(v: VillagerInstance, dt: number, elapsed: number): void {
-    const home = this.buildings.find((b) => b.id === v.homeBuildingId);
+    const home = this.buildingsById.get(v.homeBuildingId);
     if (!home) return;
 
     this.syncVillagerCarryVisual(v);
@@ -1971,9 +2148,7 @@ export class VillageSimulation {
             v.state = "socializing";
             v.workTimer = 2.6 + Math.random() * 1.4;
             if (v.toolMesh) v.toolMesh.rotation.x = 0;
-            const hub = v.socialHubId
-              ? this.buildings.find((b) => b.id === v.socialHubId)
-              : undefined;
+            const hub = v.socialHubId ? this.buildingsById.get(v.socialHubId) : undefined;
             this.spawnEmote({
               villagerId: v.id,
               x: v.x + v.sepX,
@@ -2069,7 +2244,7 @@ export class VillageSimulation {
       }
 
       if (v.job === "builder" && v.targetBuildingId) {
-        const site = this.buildings.find((b) => b.id === v.targetBuildingId);
+        const site = this.buildingsById.get(v.targetBuildingId);
         if (!site || site.constructed) {
           v.targetBuildingId = null;
           v.state = "idle";
@@ -2535,6 +2710,7 @@ export class VillageSimulation {
         this.plantedTreeTiles.delete(this.tileKey(tile.gx, tile.gz));
         this.world.setTileProp(tile.gx, tile.gz, "stump");
         tile.regrowTimer = 0;
+        this.regrowingStumps.add(tile);
         this.navVersion++;
         this.spawnParticles(v.x, vElev + 0.7, v.z, 0x8f6138, 6);
         v.carrying = "wood";
@@ -2554,7 +2730,8 @@ export class VillageSimulation {
       if (tile && tile.terrain === "farm") {
         if (tile.cropStage >= 0.85) {
           tile.cropStage = 0.15;
-          this.world.updateCropVisual(tile);
+          this.uploadCropVisual(tile, true);
+          this.growingFarms.add(tile);
           const hasWindmill = this.buildings.some(
             (b) =>
               b.kind === "windmill" &&
@@ -2576,7 +2753,8 @@ export class VillageSimulation {
         }
         // Tending speeds up growth (Green Thumb nurtures even faster!)
         tile.cropStage = Math.min(1, tile.cropStage + (v.trait === "green_thumb" ? 0.7 : 0.45));
-        this.world.updateCropVisual(tile);
+        this.uploadCropVisual(tile, true);
+        this.trackFarmTile(tile);
       }
       v.state = "idle";
       return;
@@ -2746,22 +2924,18 @@ export class VillageSimulation {
     count: number,
     isSmoke = false,
   ): void {
-    const mat = new THREE.MeshStandardMaterial({
-      color,
-      roughness: 0.9,
-      flatShading: true,
-      transparent: isSmoke,
-      opacity: isSmoke ? 0.65 : 1,
-    });
+    const maxParticles = MAX_OPAQUE_PARTICLES + MAX_SMOKE_PARTICLES;
     for (let i = 0; i < count; i++) {
-      const m = new THREE.Mesh(this.particleGeo, mat);
-      m.position.set(x, y, z);
-      this.scene.add(m);
+      if (this.particles.length >= maxParticles) break;
       this.particles.push({
-        mesh: m,
+        x,
+        y,
+        z,
         vx: (Math.random() - 0.5) * (isSmoke ? 0.4 : 2.2),
         vy: isSmoke ? 0.8 + Math.random() * 0.4 : 1.8 + Math.random() * 1.5,
         vz: (Math.random() - 0.5) * (isSmoke ? 0.4 : 2.2),
+        color,
+        isSmoke,
         life: 0,
         maxLife: isSmoke ? 1.8 : 0.75,
       });
@@ -2773,18 +2947,108 @@ export class VillageSimulation {
       const p = this.particles[i]!;
       p.life += dt;
       if (p.life >= p.maxLife) {
-        this.scene.remove(p.mesh);
         this.particles.splice(i, 1);
         continue;
       }
-      p.mesh.position.x += p.vx * dt;
-      p.mesh.position.y += p.vy * dt;
-      p.mesh.position.z += p.vz * dt;
-      if (p.maxLife < 1.0) {
-        p.vy -= 5.2 * dt; // Gravity for chips/sparks
+      p.x += p.vx * dt;
+      p.y += p.vy * dt;
+      p.z += p.vz * dt;
+      if (!p.isSmoke) {
+        p.vy -= 5.2 * dt; // Gravity for chips/sparks/confetti
       }
-      const s = 1 - p.life / p.maxLife;
-      p.mesh.scale.setScalar(Math.max(0.05, s));
+    }
+  }
+
+  private syncParticlePools(elapsed: number): void {
+    let opaqueCount = 0;
+    let smokeCount = 0;
+    let fireflyCount = 0;
+
+    const pos = this.tmpPartPos;
+    const scale = this.tmpPartScale;
+    const euler = this.tmpPartEuler;
+    const quat = this.tmpPartQuat;
+    const mat = this.tmpPartMat;
+    const col = this.tmpPartColor;
+
+    // 1. Pack burst particles (chips/sparks/confetti -> opaque pool, chimney smoke -> smoke pool)
+    quat.identity();
+    for (let i = 0; i < this.particles.length; i++) {
+      const p = this.particles[i]!;
+      const s = Math.max(0.05, 1 - p.life / p.maxLife);
+      pos.set(p.x, p.y, p.z);
+      scale.set(s, s, s);
+      mat.compose(pos, quat, scale);
+      col.setHex(p.color);
+
+      if (p.isSmoke) {
+        if (smokeCount < MAX_SMOKE_PARTICLES) {
+          this.smokeParticlePool.setMatrixAt(smokeCount, mat);
+          this.smokeParticlePool.setColorAt(smokeCount, col);
+          smokeCount++;
+        }
+      } else if (opaqueCount < MAX_OPAQUE_PARTICLES) {
+        this.opaqueParticlePool.setMatrixAt(opaqueCount, mat);
+        this.opaqueParticlePool.setColorAt(opaqueCount, col);
+        opaqueCount++;
+      }
+    }
+
+    // 2. Pack seasonal weather particles (snow/leaves/petals -> opaque pool, fireflies -> additive pool)
+    for (let i = 0; i < this.weatherParticles.length; i++) {
+      const wp = this.weatherParticles[i]!;
+      if (wp.kind === "firefly") {
+        if (fireflyCount >= MAX_FIREFLY_PARTICLES) continue;
+        const fadeIn = Math.min(1, wp.life / 1.0);
+        const lifeFadeOut = Math.min(1, Math.max(0, (wp.maxLife - wp.life) / 1.2));
+        const twinkle = 0.68 + 0.32 * Math.sin(elapsed * 3.6 + wp.phase);
+        const alpha = fadeIn * lifeFadeOut * wp.fadeOut;
+        const sizeMult = 0.4 + 0.6 * alpha;
+
+        pos.set(wp.x, wp.y, wp.z);
+        euler.set(0, wp.rotY, 0);
+        quat.setFromEuler(euler);
+        scale.set(wp.scaleX * sizeMult, wp.scaleY * sizeMult, wp.scaleZ * sizeMult);
+        mat.compose(pos, quat, scale);
+
+        // Additive blending: scaling RGB by twinkle * alpha smoothly fades & twinkles on WebGPU + WebGL2
+        col.setHex(wp.color).multiplyScalar(twinkle * alpha);
+        this.fireflyParticlePool.setMatrixAt(fireflyCount, mat);
+        this.fireflyParticlePool.setColorAt(fireflyCount, col);
+        fireflyCount++;
+      } else {
+        if (opaqueCount >= MAX_OPAQUE_PARTICLES) continue;
+        // Smooth shrink/fade-out as falling snow/leaves/petals approach the ground
+        const groundFade = THREE.MathUtils.clamp((wp.y + 0.15) / 1.35, 0, 1);
+        const fade = groundFade * wp.fadeOut;
+        const sizeMult = Math.max(0.02, fade);
+
+        pos.set(wp.x, wp.y, wp.z);
+        euler.set(wp.rotX, wp.rotY, 0);
+        quat.setFromEuler(euler);
+        scale.set(wp.scaleX * sizeMult, wp.scaleY * sizeMult, wp.scaleZ * sizeMult);
+        mat.compose(pos, quat, scale);
+        col.setHex(wp.color);
+
+        this.opaqueParticlePool.setMatrixAt(opaqueCount, mat);
+        this.opaqueParticlePool.setColorAt(opaqueCount, col);
+        opaqueCount++;
+      }
+    }
+
+    this.finalizeParticlePool(this.opaqueParticlePool, opaqueCount);
+    this.finalizeParticlePool(this.smokeParticlePool, smokeCount);
+    this.finalizeParticlePool(this.fireflyParticlePool, fireflyCount);
+  }
+
+  private finalizeParticlePool(pool: THREE.InstancedMesh, count: number): void {
+    pool.count = count;
+    pool.visible = count > 0;
+    if (count > 0) {
+      pool.instanceMatrix.needsUpdate = true;
+      if (pool.instanceColor) {
+        pool.instanceColor.needsUpdate = true;
+      }
     }
   }
 
@@ -2798,7 +3062,9 @@ export class VillageSimulation {
   }
 
   private updatePopups(dt: number, camera: THREE.Camera): void {
-    const v = new THREE.Vector3();
+    const v = this.tmpProjVec;
+    const vw = this.viewportWidth;
+    const vh = this.viewportHeight;
     for (let i = this.popups.length - 1; i >= 0; i--) {
       const p = this.popups[i]!;
       p.life += dt;
@@ -2809,8 +3075,8 @@ export class VillageSimulation {
       }
       p.y += dt * 0.85;
       v.set(p.x, p.y, p.z).project(camera);
-      const sx = (v.x * 0.5 + 0.5) * window.innerWidth;
-      const sy = (-v.y * 0.5 + 0.5) * window.innerHeight;
+      const sx = (v.x * 0.5 + 0.5) * vw;
+      const sy = (-v.y * 0.5 + 0.5) * vh;
       p.el.style.transform = `translate(${sx}px, ${sy}px) translate(-50%, -50%)`;
       p.el.style.opacity = `${Math.max(0, 1 - p.life / p.maxLife)}`;
     }
@@ -2857,7 +3123,9 @@ export class VillageSimulation {
   }
 
   private updateEmotes(dt: number, camera: THREE.Camera): void {
-    const v = new THREE.Vector3();
+    const v = this.tmpProjVec;
+    const vw = this.viewportWidth;
+    const vh = this.viewportHeight;
     for (let i = this.emotes.length - 1; i >= 0; i--) {
       const e = this.emotes[i]!;
       e.life += dt;
@@ -2868,7 +3136,7 @@ export class VillageSimulation {
       }
 
       if (e.villagerId) {
-        const owner = this.villagers.find((x) => x.id === e.villagerId);
+        const owner = this.villagersById.get(e.villagerId);
         if (!owner) {
           e.el.remove();
           this.emotes.splice(i, 1);
@@ -2878,7 +3146,7 @@ export class VillageSimulation {
         e.y = owner.mesh.position.y + 1.4;
         e.z = owner.z + owner.sepZ;
       } else if (e.buildingId) {
-        const b = this.buildings.find((x) => x.id === e.buildingId);
+        const b = this.buildingsById.get(e.buildingId);
         if (!b || b.workerId) {
           e.el.remove();
           this.emotes.splice(i, 1);
@@ -2893,8 +3161,8 @@ export class VillageSimulation {
         continue;
       }
 
-      const sx = (v.x * 0.5 + 0.5) * window.innerWidth;
-      const sy = (-v.y * 0.5 + 0.5) * window.innerHeight;
+      const sx = (v.x * 0.5 + 0.5) * vw;
+      const sy = (-v.y * 0.5 + 0.5) * vh;
       const popIn = Math.min(1, e.life / 0.16);
       const scale = 0.75 + popIn * 0.25;
       const fadeOut = Math.min(1, (e.maxLife - e.life) / 0.4);
@@ -2935,7 +3203,7 @@ export class VillageSimulation {
 
     const villagers: VillageSaveData["villagers"] = [];
     for (const v of this.villagers) {
-      const home = this.buildings.find((b) => b.id === v.homeBuildingId);
+      const home = this.buildingsById.get(v.homeBuildingId);
       if (!home) continue;
       villagers.push({
         name: v.name,
@@ -2968,10 +3236,12 @@ export class VillageSimulation {
       this.scene.remove(b.mesh);
     }
     this.buildings = [];
+    this.buildingsById.clear();
     for (const v of this.villagers) {
       this.scene.remove(v.mesh);
     }
     this.villagers = [];
+    this.villagersById.clear();
     for (const e of this.emotes) {
       e.el.remove();
     }
@@ -2980,6 +3250,18 @@ export class VillageSimulation {
       p.el.remove();
     }
     this.popups = [];
+    this.particles = [];
+    this.weatherParticles = [];
+    this.finalizeParticlePool(this.opaqueParticlePool, 0);
+    this.finalizeParticlePool(this.smokeParticlePool, 0);
+    this.finalizeParticlePool(this.fireflyParticlePool, 0);
+    for (const light of this.pointLightPool) {
+      light.intensity = 0;
+      light.visible = false;
+    }
+    this.growingFarms.clear();
+    this.regrowingStumps.clear();
+    this.lastUploadedCropStage.clear();
     this.claimedTiles.clear();
     this.plantedTreeTiles.clear();
     this.flowEvents = [];
@@ -3047,9 +3329,14 @@ export class VillageSimulation {
       const t = this.world.getTile(ov.gx, ov.gz);
       if (!t || t.terrain === "water" || t.terrain === "sand" || t.hasSteps) continue;
       this.world.setTileTerrain(ov.gx, ov.gz, ov.terrain);
-      if (ov.terrain === "farm" && typeof ov.cropStage === "number") {
-        t.cropStage = ov.cropStage;
-        this.world.updateCropVisual(t);
+      if (ov.terrain === "farm") {
+        if (typeof ov.cropStage === "number") {
+          t.cropStage = ov.cropStage;
+          this.uploadCropVisual(t, true);
+        } else {
+          this.lastUploadedCropStage.set(t, t.cropStage);
+        }
+        this.trackFarmTile(t);
       }
     }
 
@@ -3057,6 +3344,9 @@ export class VillageSimulation {
       const t = this.world.getTile(po.gx, po.gz);
       if (!t || t.terrain === "water") continue;
       this.world.setTileProp(po.gx, po.gz, po.prop);
+      if (po.prop === "stump") {
+        this.regrowingStumps.add(t);
+      }
     }
 
     const buildingByCoord = new Map<string, BuildingInstance>();
@@ -3118,6 +3408,7 @@ export class VillageSimulation {
       };
       home.workerId = id;
       this.villagers.push(villager);
+      this.villagersById.set(id, villager);
     }
 
     // Fill any constructed workplaces that still need a worker and have housing
