@@ -229,11 +229,13 @@ export class CozyHud {
     const r = this.sim.resources;
     const pop = this.sim.villagers.length;
     const maxPop = this.sim.getMaxPopulation();
+    const overHousing = this.sim.isOverHousingCapacity();
     const coziness = this.sim.getCoziness();
     const speedBonusPct = Math.round((this.sim.getToolSpeedBonus() - 1) * 100);
     const breadBonusPct = Math.round((this.sim.getBreadSpeedBonus() - 1) * 100);
     const tod = this.sim.timeOfDay;
     const season = this.sim.season;
+    const seasonMeta = SEASON_META[season];
     const cfg = this.sim.getIslandConfig();
 
     const hintText =
@@ -261,8 +263,9 @@ export class CozyHud {
               <div class="res-item" title="Food (Wheat & Fish)">🌾 ${r.food} <span class="res-label">Food</span></div>
               <div class="res-item" title="Bread (from Bakery — +${breadBonusPct}% walk/work speed & Coziness)">🥐 ${r.bread} <span class="res-label">Bread</span></div>
               <div class="res-item" title="Tools boost villager speed (+${speedBonusPct}%)">⚒️ ${r.tools} <span class="res-label">Tools</span></div>
-              <div class="res-item" title="Villagers / Housing capacity">👥 ${pop}/${maxPop}</div>
-              <div class="res-item" title="Village Coziness">✨ ${coziness}</div>
+              <div class="res-item ${overHousing ? "res-item--warn" : ""}" title="${overHousing ? "Over housing capacity! Build a Cottage or Tavern — unhoused villagers work 20% slower" : "Villagers / Housing capacity"}">👥 ${pop}/${maxPop}${overHousing ? " 🏡?" : ""}</div>
+              <div class="res-item" title="Village Coziness${seasonMeta.hearthCozinessBonus > 0 ? ` (includes +${seasonMeta.hearthCozinessBonus} winter hearth bonus per Tavern & Bakery)` : ""}">✨ ${coziness}</div>
+              <div class="res-item res-item--season" title="${seasonMeta.label}: ${seasonMeta.effectDetail}">${seasonMeta.icon} <span class="res-label">${seasonMeta.effectShort}</span></div>
             </div>
           </div>
           ${this.renderRosterHtml()}
@@ -275,7 +278,7 @@ export class CozyHud {
           <span style="opacity:0.25">|</span>
           ${SEASON_ORDER.map(
             (s) =>
-              `<button class="icon-btn ${season === s ? "active" : ""}" data-season="${s}" title="${SEASON_META[s].label}">${SEASON_META[s].icon}</button>`,
+              `<button class="icon-btn ${season === s ? "active" : ""}" data-season="${s}" title="${SEASON_META[s].label} — ${SEASON_META[s].effectDetail}">${SEASON_META[s].icon}</button>`,
           ).join("")}
           <button class="icon-btn ${this.sim.autoSeason ? "active" : ""}" data-autoseason="1" title="Auto-cycle seasons">🔄</button>
           <span style="opacity:0.25">|</span>
@@ -376,9 +379,10 @@ export class CozyHud {
       .map((v) => {
         const meta = JOB_META[v.job];
         const trait = TRAIT_META[v.trait];
+        const unhoused = this.sim.isVillagerUnhoused(v.id);
         return `
-          <div class="roster-item" data-villager="${v.id}" title="${trait.icon} ${trait.label}: ${trait.description}">
-            <div><strong>${meta.icon} ${v.name}</strong> · ${meta.label} <span class="roster-trait">${trait.icon}</span></div>
+          <div class="roster-item" data-villager="${v.id}" title="${trait.icon} ${trait.label}: ${trait.description}${unhoused ? " · Needs housing (-20% speed)" : ""}">
+            <div><strong>${meta.icon} ${v.name}</strong> · ${meta.label} <span class="roster-trait">${trait.icon}</span>${unhoused ? ` <span class="roster-warn" title="Needs housing (-20% speed)">🏡?</span>` : ""}</div>
             <div class="roster-status">${v.statusText}</div>
           </div>
         `;
@@ -445,6 +449,7 @@ export class CozyHud {
       if (!v) return "";
       const meta = JOB_META[v.job];
       const trait = TRAIT_META[v.trait];
+      const unhoused = this.sim.isVillagerUnhoused(v.id);
       return `
         <div class="inspector-card">
           <div class="inspector-header">
@@ -456,6 +461,7 @@ export class CozyHud {
             <span>${trait.icon} <strong>${trait.label}</strong></span>
             <span class="trait-desc">${trait.description}</span>
           </div>
+          ${unhoused ? `<div class="housing-warn-badge">🏡 Needs housing — -20% walk & work speed until a Cottage or Tavern is built.</div>` : ""}
           <div class="inspector-desc" data-inspector-status="1" style="color:var(--text-cream)">${v.statusText}</div>
         </div>
       `;

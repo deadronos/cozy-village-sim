@@ -123,6 +123,192 @@ function coordKey(gx: number, gz: number): number {
   return gz * MAP_SIZE + gx;
 }
 
+export function isWalkableTile(tile: GridTile | null): boolean {
+  return Number.isFinite(getTileMoveCost(tile, false, false, false));
+}
+
+/**
+ * Flood-fills walkable tiles into connected component IDs (`-1` for impassable tiles)
+ * using the exact same elevation/step and diagonal corner-cutting rules as A*.
+ */
+export function computeWalkableComponents(world: IslandWorld): Int32Array {
+  const totalCells = MAP_SIZE * MAP_SIZE;
+  const components = new Int32Array(totalCells);
+  components.fill(-1);
+
+  let nextCompId = 0;
+  const queue: number[] = [];
+
+  for (let gz = 0; gz < MAP_SIZE; gz++) {
+    for (let gx = 0; gx < MAP_SIZE; gx++) {
+      const startKey = coordKey(gx, gz);
+      if (components[startKey] !== -1) continue;
+      const startTile = world.getTile(gx, gz);
+      if (!isWalkableTile(startTile)) continue;
+
+      const compId = nextCompId++;
+      components[startKey] = compId;
+      queue.length = 0;
+      queue.push(startKey);
+      let head = 0;
+
+      while (head < queue.length) {
+        const currKey = queue[head++]!;
+        const cx = currKey % MAP_SIZE;
+        const cz = (currKey - cx) / MAP_SIZE;
+        const currTile = world.getTile(cx, cz);
+        if (!currTile) continue;
+
+        for (const [dx, dz] of DIRS) {
+          const nx = cx + dx;
+          const nz = cz + dz;
+          if (nx < 0 || nx >= MAP_SIZE || nz < 0 || nz >= MAP_SIZE) continue;
+
+          const nKey = coordKey(nx, nz);
+          if (components[nKey] !== -1) continue;
+
+          const neighborTile = world.getTile(nx, nz);
+          if (!neighborTile || !isWalkableTile(neighborTile)) continue;
+
+          const isDiag = dx !== 0 && dz !== 0;
+          if (!canTraverseStep(currTile, neighborTile, isDiag)) continue;
+
+          if (isDiag) {
+            const orthoA = world.getTile(cx + dx, cz);
+            const orthoB = world.getTile(cx, cz + dz);
+            if (!orthoA || !orthoB || !isWalkableTile(orthoA) || !isWalkableTile(orthoB)) continue;
+            if (
+              !canTraverseStep(currTile, orthoA, false) ||
+              !canTraverseStep(currTile, orthoB, false) ||
+              !canTraverseStep(neighborTile, orthoA, false) ||
+              !canTraverseStep(neighborTile, orthoB, false)
+            ) {
+              continue;
+            }
+          }
+
+          components[nKey] = compId;
+          queue.push(nKey);
+        }
+      }
+    }
+  }
+
+  return components;
+}
+
+/**
+ * Returns the set of walkable connected-component IDs reachable from `(gx, gz)`.
+ * Handles both normal walkable tiles and villagers standing on a building tile (e.g. a Fishing Dock).
+ */
+export function getReachableComponentsFrom(
+  world: IslandWorld,
+  components: Int32Array,
+  gx: number,
+  gz: number,
+): Set<number> {
+  const result = new Set<number>();
+  if (gx < 0 || gx >= MAP_SIZE || gz < 0 || gz >= MAP_SIZE) return result;
+
+  const key = coordKey(gx, gz);
+  const direct = components[key]!;
+  if (direct >= 0) {
+    result.add(direct);
+    return result;
+  }
+
+  const startTile = world.getTile(gx, gz);
+  if (!startTile) return result;
+
+  for (const [dx, dz] of DIRS) {
+    const nx = gx + dx;
+    const nz = gz + dz;
+    if (nx < 0 || nx >= MAP_SIZE || nz < 0 || nz >= MAP_SIZE) continue;
+    const compId = components[coordKey(nx, nz)]!;
+    if (compId < 0) continue;
+
+    const neighborTile = world.getTile(nx, nz);
+    if (!neighborTile) continue;
+    const isDiag = dx !== 0 && dz !== 0;
+    if (!canTraverseStep(startTile, neighborTile, isDiag)) continue;
+
+    if (isDiag) {
+      const orthoA = world.getTile(gx + dx, gz);
+      const orthoB = world.getTile(gx, gz + dz);
+      if (!orthoA || !orthoB || !isWalkableTile(orthoA) || !isWalkableTile(orthoB)) continue;
+      if (
+        !canTraverseStep(startTile, orthoA, false) ||
+        !canTraverseStep(startTile, orthoB, false)
+      ) {
+        continue;
+      }
+    }
+
+    result.add(compId);
+  }
+
+  return result;
+}
+
+/**
+ * Fast O(1) reachability check against cached walkable component IDs, supporting
+ * `goalAdjacent` and `allowGoalBuilding` options used by villager task selection.
+ */
+export function isTileReachableFromComponents(
+  world: IslandWorld,
+  components: Int32Array,
+  startComps: Set<number>,
+  goalGx: number,
+  goalGz: number,
+  options: PathOptions = {},
+): boolean {
+  if (startComps.size === 0) return false;
+  if (goalGx < 0 || goalGx >= MAP_SIZE || goalGz < 0 || goalGz >= MAP_SIZE) return false;
+
+  const goalTile = world.getTile(goalGx, goalGz);
+  if (!goalTile) return false;
+
+  if (options.goalAdjacent) {
+    for (const [dx, dz] of DIRS) {
+      const nx = goalGx + dx;
+      const nz = goalGz + dz;
+      if (nx < 0 || nx >= MAP_SIZE || nz < 0 || nz >= MAP_SIZE) continue;
+      const t = world.getTile(nx, nz);
+      if (!t || t.terrain === "water" || t.buildingId !== null) continue;
+      const isDiag = dx !== 0 && dz !== 0;
+      if (!canTraverseStep(t, goalTile, isDiag)) continue;
+      if (startComps.has(components[coordKey(nx, nz)]!)) return true;
+    }
+    return false;
+  }
+
+  if (options.allowGoalBuilding && goalTile.buildingId !== null) {
+    const directComp = components[coordKey(goalGx, goalGz)]!;
+    if (directComp >= 0 && startComps.has(directComp)) return true;
+    for (const [dx, dz] of DIRS) {
+      const nx = goalGx + dx;
+      const nz = goalGz + dz;
+      if (nx < 0 || nx >= MAP_SIZE || nz < 0 || nz >= MAP_SIZE) continue;
+      const compId = components[coordKey(nx, nz)]!;
+      if (!startComps.has(compId)) continue;
+      const t = world.getTile(nx, nz);
+      if (!t) continue;
+      const isDiag = dx !== 0 && dz !== 0;
+      if (!canTraverseStep(t, goalTile, isDiag)) continue;
+      if (isDiag) {
+        const orthoA = world.getTile(nx - dx, nz);
+        const orthoB = world.getTile(nx, nz - dz);
+        if (!orthoA || !orthoB || !isWalkableTile(orthoA) || !isWalkableTile(orthoB)) continue;
+        if (!canTraverseStep(t, orthoA, false) || !canTraverseStep(t, orthoB, false)) continue;
+      }
+      return true;
+    }
+    return false;
+  }
+
+  return startComps.has(components[coordKey(goalGx, goalGz)]!);
+}
+
 /**
  * Computes an optimal elevation-aware A* grid path from `(startGx, startGz)` to `(goalGx, goalGz)`.
  * Returns an array of grid coordinates (excluding the start tile) or `null` if unreachable.
