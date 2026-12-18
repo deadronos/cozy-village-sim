@@ -86,7 +86,7 @@ export class AssetLibrary {
     hoeProngs: new THREE.BoxGeometry(0.14, 0.04, 0.04),
   };
 
-  public async loadAll(): Promise<void> {
+  public async loadAll(onProgress?: (loaded: number, total: number) => void): Promise<void> {
     const base = import.meta.env.BASE_URL;
     const entries = Object.entries(ASSET_PATHS) as [AssetKey, string][];
 
@@ -97,6 +97,10 @@ export class AssetLibrary {
       if (list) list.push(key);
       else keysByPath.set(path, [key]);
     }
+
+    const total = keysByPath.size;
+    let loaded = 0;
+    onProgress?.(0, total);
 
     await Promise.all(
       Array.from(keysByPath.entries()).map(async ([path, keys]) => {
@@ -111,6 +115,8 @@ export class AssetLibrary {
         for (const key of keys) {
           this.templates.set(key, root);
         }
+        loaded += 1;
+        onProgress?.(loaded, total);
       }),
     );
   }

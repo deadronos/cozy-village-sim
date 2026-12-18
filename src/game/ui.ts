@@ -39,7 +39,8 @@ export interface HudCallbacks {
   onToolChange(tool: ToolMode): void;
   onTimeOfDayChange(tod: TimeOfDay): void;
   onSeasonChange(season: Season): void;
-  onFocusPosition(x: number, z: number): void;
+  onFocusPosition(x: number, y: number, z: number): void;
+  onUndo(): void;
   onNewIsland(config: IslandConfig): void;
   onPhotoModeChange(enabled: boolean): void;
   onTurntableChange(enabled: boolean): void;
@@ -102,6 +103,7 @@ export class CozyHud {
   private photoToastTimeout: ReturnType<typeof setTimeout> | null = null;
   private mainHudMounted = false;
   private renderedInspectorKey = "";
+  private hoverHintOverride: string | null = null;
   private rosterRows = new Map<string, HTMLElement>();
   private buildCardEls: Array<{ kind: BuildingKind; el: HTMLButtonElement }> = [];
 
@@ -126,11 +128,26 @@ export class CozyHud {
 
   public setTool(tool: ToolMode): void {
     this.activeTool = tool;
+    this.hoverHintOverride = null;
     this.callbacks.onToolChange(tool);
     if (this.mainHudMounted && !this.photoMode && !this.isModalOpen) {
       this.syncToolSelection();
     } else {
       this.render();
+    }
+  }
+
+  public setHoverHint(reason: string | null): void {
+    if (this.hoverHintOverride === reason) return;
+    this.hoverHintOverride = reason;
+    const hintEl = this.root.querySelector<HTMLElement>("[data-hint-bar]");
+    if (!hintEl) return;
+    if (reason) {
+      hintEl.textContent = `⚠️ ${reason}`;
+      hintEl.classList.add("hint-bar--warn");
+    } else {
+      hintEl.textContent = this.getHintText();
+      hintEl.classList.remove("hint-bar--warn");
     }
   }
 
@@ -210,12 +227,12 @@ export class CozyHud {
 
   private getHintText(): string {
     return this.activeTool.category === "build"
-      ? `Click to place ${BUILDING_DEFS[this.activeTool.building].name} • R to rotate • Esc to cancel`
+      ? `Click to place ${BUILDING_DEFS[this.activeTool.building].name} • R to rotate • Cmd/Ctrl+Z undo • Esc to cancel`
       : this.activeTool.category === "paint"
-        ? `Click & drag to paint ${this.activeTool.paint} • Esc to stop`
+        ? `Click & drag to paint ${this.activeTool.paint} • Cmd/Ctrl+Z undo • Esc to stop`
         : this.activeTool.category === "demolish"
-          ? `Click tiles or buildings to clear • Esc to stop`
-          : `WASD pan • Right-drag or Q/E orbit • Scroll zoom • H Photo Mode • T Turntable`;
+          ? `Click buildings to remove • Drag to clear paths & props • Cmd/Ctrl+Z undo • Esc to stop`
+          : `WASD / Space+drag pan • Right-drag or Q/E orbit • F Town Hall • 1–3 speed • Space pause • X Clear`;
   }
 
   private getResourceBaseTitles(): Record<
@@ -277,8 +294,15 @@ export class CozyHud {
   private syncToolSelection(): void {
     const hintEl = this.root.querySelector<HTMLElement>("[data-hint-bar]");
     if (hintEl) {
-      const nextHint = this.getHintText();
-      if (hintEl.textContent !== nextHint) hintEl.textContent = nextHint;
+      if (this.hoverHintOverride) {
+        const nextHint = `⚠️ ${this.hoverHintOverride}`;
+        if (hintEl.textContent !== nextHint) hintEl.textContent = nextHint;
+        hintEl.classList.add("hint-bar--warn");
+      } else {
+        const nextHint = this.getHintText();
+        if (hintEl.textContent !== nextHint) hintEl.textContent = nextHint;
+        hintEl.classList.remove("hint-bar--warn");
+      }
     }
 
     for (const { kind, el } of this.buildCardEls) {
@@ -579,6 +603,11 @@ export class CozyHud {
     if (muteBtn) {
       const nextMute = this.audio.muted ? "🔇" : "🔊";
       if (muteBtn.textContent !== nextMute) muteBtn.textContent = nextMute;
+      muteBtn.setAttribute("aria-label", this.audio.muted ? "Unmute audio" : "Mute audio");
+    }
+    const undoBtn = this.root.querySelector<HTMLButtonElement>("[data-undo]");
+    if (undoBtn) {
+      undoBtn.disabled = !this.sim.canUndo();
     }
 
     // Build/Decor card affordability in place
@@ -652,23 +681,26 @@ export class CozyHud {
         </div>
 
         <div class="glass-bar controls-group">
-          <button class="icon-btn ${tod === "morning" ? "active" : ""}" data-tod="morning" title="Morning sun">☀️</button>
-          <button class="icon-btn ${tod === "golden" ? "active" : ""}" data-tod="golden" title="Golden hour">🌅</button>
-          <button class="icon-btn ${tod === "dusk" ? "active" : ""}" data-tod="dusk" title="Cozy dusk & nightlife">🌙</button>
+          <button class="icon-btn ${tod === "morning" ? "active" : ""}" data-tod="morning" title="Morning sun" aria-label="Morning sun">☀️</button>
+          <button class="icon-btn ${tod === "golden" ? "active" : ""}" data-tod="golden" title="Golden hour" aria-label="Golden hour">🌅</button>
+          <button class="icon-btn ${tod === "dusk" ? "active" : ""}" data-tod="dusk" title="Cozy dusk & nightlife" aria-label="Cozy dusk and nightlife">🌙</button>
           <span style="opacity:0.25">|</span>
           ${SEASON_ORDER.map(
             (s) =>
-              `<button class="icon-btn ${season === s ? "active" : ""}" data-season="${s}" title="${SEASON_META[s].label} — ${SEASON_META[s].effectDetail}">${SEASON_META[s].icon}</button>`,
+              `<button class="icon-btn ${season === s ? "active" : ""}" data-season="${s}" title="${SEASON_META[s].label} — ${SEASON_META[s].effectDetail}" aria-label="${SEASON_META[s].label} season">${SEASON_META[s].icon}</button>`,
           ).join("")}
-          <button class="icon-btn ${this.sim.autoSeason ? "active" : ""}" data-autoseason="1" title="Auto-cycle seasons">🔄</button>
+          <button class="icon-btn ${this.sim.autoSeason ? "active" : ""}" data-autoseason="1" title="Auto-cycle seasons" aria-label="Toggle automatic season cycling">🔄</button>
           <span style="opacity:0.25">|</span>
-          <button class="icon-btn ${this.sim.speedMultiplier === 0 ? "active" : ""}" data-speed="0" title="Pause">⏸</button>
-          <button class="icon-btn ${this.sim.speedMultiplier === 1 ? "active" : ""}" data-speed="1" title="Normal speed">1x</button>
-          <button class="icon-btn ${this.sim.speedMultiplier === 2 ? "active" : ""}" data-speed="2" title="Fast speed">2x</button>
-          <button class="icon-btn" data-mute="1" title="Toggle cozy audio & ambient soundscape">${this.audio.muted ? "🔇" : "🔊"}</button>
-          <button class="icon-btn ${this.photoMode ? "active" : ""}" data-photo-mode="1" title="Photo Mode & Diorama Postcards (H)">📷</button>
-          <button class="icon-btn ${this.newIslandModalOpen ? "active" : ""}" data-open-island="1" title="New Island & Map Seed Generator">🗺️</button>
-          <button class="icon-btn ${this.saveModalOpen ? "active" : ""}" data-open-save="1" title="Save, Load & Share JSON">💾</button>
+          <button class="icon-btn ${this.sim.speedMultiplier === 0 ? "active" : ""}" data-speed="0" title="Pause (0 / Space)" aria-label="Pause simulation">⏸</button>
+          <button class="icon-btn ${this.sim.speedMultiplier === 1 ? "active" : ""}" data-speed="1" title="Normal speed (1)" aria-label="Normal speed (1x)">1x</button>
+          <button class="icon-btn ${this.sim.speedMultiplier === 2 ? "active" : ""}" data-speed="2" title="Fast speed (2)" aria-label="Fast speed (2x)">2x</button>
+          <button class="icon-btn ${this.sim.speedMultiplier === 3 ? "active" : ""}" data-speed="3" title="Turbo speed (3)" aria-label="Turbo speed (3x)">3x</button>
+          <span style="opacity:0.25">|</span>
+          <button class="icon-btn" data-undo="1" title="Undo last action (Cmd/Ctrl+Z)" aria-label="Undo last action" ${this.sim.canUndo() ? "" : "disabled"}>↩️</button>
+          <button class="icon-btn" data-mute="1" title="Toggle cozy audio & ambient soundscape" aria-label="${this.audio.muted ? "Unmute audio" : "Mute audio"}">${this.audio.muted ? "🔇" : "🔊"}</button>
+          <button class="icon-btn ${this.photoMode ? "active" : ""}" data-photo-mode="1" title="Photo Mode & Diorama Postcards (H)" aria-label="Toggle Photo Mode">📷</button>
+          <button class="icon-btn ${this.newIslandModalOpen ? "active" : ""}" data-open-island="1" title="New Island & Map Seed Generator" aria-label="Open New Island and Map Seed generator">🗺️</button>
+          <button class="icon-btn ${this.saveModalOpen ? "active" : ""}" data-open-save="1" title="Save, Load & Share JSON" aria-label="Open Save, Load, and Share menu">💾</button>
         </div>
       </div>
 
@@ -677,7 +709,7 @@ export class CozyHud {
       ${this.newIslandModalOpen ? this.renderNewIslandModalHtml() : ""}
 
       <div class="hud-bottom-wrap">
-        <div class="hint-bar" data-hint-bar="1">${hintText}</div>
+        <div class="hint-bar ${this.hoverHintOverride ? "hint-bar--warn" : ""}" data-hint-bar="1">${this.hoverHintOverride ? `⚠️ ${this.escapeHtml(this.hoverHintOverride)}` : hintText}</div>
         <div class="toolbar-container">
           <div class="toolbar-tabs">
             <button class="tab-btn ${this.activeTab === "build" ? "active" : ""}" data-tab="build">🏗️ Buildings</button>
@@ -811,7 +843,7 @@ export class CozyHud {
         <div class="inspector-card">
           <div class="inspector-header">
             <div class="inspector-title">${def.icon} ${def.name} ${isUpgradable ? `<span style="font-size:11px;color:var(--accent-gold)">Lv.${b.level}</span>` : ""}</div>
-            <button class="icon-btn" data-close-inspector="1">✕</button>
+            <button class="icon-btn" data-close-inspector="1" aria-label="Close inspector">✕</button>
           </div>
           <div class="inspector-desc">${def.description}</div>
           <div class="inspector-desc" data-inspector-status="1" style="color:var(--text-cream)">${statusLine}</div>
@@ -848,7 +880,7 @@ export class CozyHud {
         <div class="inspector-card">
           <div class="inspector-header">
             <div class="inspector-title">${meta.icon} ${v.name}</div>
-            <button class="icon-btn" data-close-inspector="1">✕</button>
+            <button class="icon-btn" data-close-inspector="1" aria-label="Close inspector">✕</button>
           </div>
           <div class="inspector-desc">Role: <strong>${meta.label}</strong></div>
           <div class="trait-badge" title="${trait.description}">
@@ -881,7 +913,7 @@ export class CozyHud {
             <div class="slot-btns">
               <button class="icon-btn" data-slot-save="${slot}">Save</button>
               <button class="icon-btn" data-slot-load="${slot}" ${res && res.ok ? "" : "disabled"}>Load</button>
-              ${res && res.ok ? `<button class="icon-btn" data-slot-del="${slot}" title="Clear slot">🗑</button>` : ""}
+              ${res && res.ok ? `<button class="icon-btn" data-slot-del="${slot}" title="Clear slot" aria-label="Clear save slot ${slot}">🗑</button>` : ""}
             </div>
           </div>
         `;
@@ -908,7 +940,7 @@ export class CozyHud {
         <div class="modal-card">
           <div class="inspector-header">
             <div class="inspector-title">💾 Save, Load & Share Village</div>
-            <button class="icon-btn" data-close-save="1">✕</button>
+            <button class="icon-btn" data-close-save="1" aria-label="Close Save and Load modal">✕</button>
           </div>
 
           ${this.modalFeedback ? `<div class="toast-msg">${this.modalFeedback}</div>` : ""}
@@ -979,7 +1011,7 @@ export class CozyHud {
         <div class="modal-card modal-card--wide">
           <div class="inspector-header">
             <div class="inspector-title">🗺️ New Island & Map Seed</div>
-            <button class="icon-btn" data-close-island="1">✕</button>
+            <button class="icon-btn" data-close-island="1" aria-label="Close New Island modal">✕</button>
           </div>
 
           ${this.modalFeedback ? `<div class="toast-msg">${this.modalFeedback}</div>` : ""}
@@ -1235,6 +1267,11 @@ export class CozyHud {
       });
     });
 
+    const undoBtn = this.root.querySelector<HTMLElement>("[data-undo]");
+    undoBtn?.addEventListener("click", () => {
+      this.callbacks.onUndo();
+    });
+
     const muteBtn = this.root.querySelector<HTMLElement>("[data-mute]");
     muteBtn?.addEventListener("click", () => {
       this.audio.muted = !this.audio.muted;
@@ -1273,7 +1310,10 @@ export class CozyHud {
       this.sim.selectedVillagerId = id;
       this.sim.selectedBuildingId = null;
       const v = id ? this.sim.getVillagerById(id) : undefined;
-      if (v) this.callbacks.onFocusPosition(v.x, v.z);
+      if (v) {
+        const vElev = (v.mesh.userData["baseY"] as number | undefined) ?? v.mesh.position.y;
+        this.callbacks.onFocusPosition(v.x, vElev, v.z);
+      }
       this.syncInspector();
     });
 
@@ -1496,10 +1536,10 @@ export class CozyHud {
           <button class="icon-btn ${this.tiltShift ? "active" : ""}" data-toggle-tiltshift="1" title="Toggle subtle miniature tilt-shift blur">🎞️ Tilt-Shift</button>
           <button class="icon-btn ${this.turntable ? "active" : ""}" data-toggle-turntable="1" title="Gentle slow camera orbit around village (T)">🌀 Turntable</button>
           <span style="opacity:0.25">|</span>
-          <button class="icon-btn ${tod === "morning" ? "active" : ""}" data-tod="morning" title="Morning sun">☀️</button>
-          <button class="icon-btn ${tod === "golden" ? "active" : ""}" data-tod="golden" title="Golden hour">🌅</button>
-          <button class="icon-btn ${tod === "dusk" ? "active" : ""}" data-tod="dusk" title="Cozy dusk">🌙</button>
-          <button class="icon-btn" data-mute="1" title="Toggle cozy audio & ambient soundscape">${this.audio.muted ? "🔇" : "🔊"}</button>
+          <button class="icon-btn ${tod === "morning" ? "active" : ""}" data-tod="morning" title="Morning sun" aria-label="Morning sun">☀️</button>
+          <button class="icon-btn ${tod === "golden" ? "active" : ""}" data-tod="golden" title="Golden hour" aria-label="Golden hour">🌅</button>
+          <button class="icon-btn ${tod === "dusk" ? "active" : ""}" data-tod="dusk" title="Cozy dusk" aria-label="Cozy dusk">🌙</button>
+          <button class="icon-btn" data-mute="1" title="Toggle cozy audio & ambient soundscape" aria-label="${this.audio.muted ? "Unmute audio" : "Mute audio"}">${this.audio.muted ? "🔇" : "🔊"}</button>
           <button class="icon-btn" data-photo-mode="1" title="Exit Photo Mode (H / Esc)">✕ Exit</button>
         </div>
       </div>

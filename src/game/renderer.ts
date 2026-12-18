@@ -22,6 +22,9 @@ export interface RendererContext {
   setAtmosphere(tod: TimeOfDay, season: Season, immediate?: boolean): void;
   updateAtmosphere(dt: number, elapsed: number): void;
   setPhotoModeCamera(enabled: boolean): void;
+  setSpacePanMode(enabled: boolean): void;
+  focusOn(x: number, y: number, z: number, immediate?: boolean): void;
+  updateCameraFocus(dt: number): void;
   updateTurntable(dt: number, enabled: boolean, keys: Set<string>): void;
   updateKeyboardPan(dt: number, keys: Set<string>): void;
 }
@@ -315,16 +318,21 @@ export async function createRendererContext(canvas: HTMLCanvasElement): Promise<
   const controls = new OrbitControls(camera, canvas);
   controls.enableDamping = true;
   controls.dampingFactor = 0.08;
+  controls.screenSpacePanning = false;
   controls.minDistance = 10;
   controls.maxDistance = 46;
   controls.maxPolarAngle = Math.PI * 0.43;
   controls.minPolarAngle = Math.PI * 0.14;
   controls.target.set(0, 0, 0);
-  // Keep left-click free for building/painting; use right-drag / middle-drag to orbit/pan
+  // Keep left-click free for building/painting; right-drag orbits, middle-drag or Space+left-drag pans
   controls.mouseButtons = {
     LEFT: null as unknown as THREE.MOUSE,
-    MIDDLE: THREE.MOUSE.DOLLY,
+    MIDDLE: THREE.MOUSE.PAN,
     RIGHT: THREE.MOUSE.ROTATE,
+  };
+  controls.touches = {
+    ONE: THREE.TOUCH.ROTATE,
+    TWO: THREE.TOUCH.DOLLY_PAN,
   };
   controls.update();
 
@@ -437,39 +445,98 @@ export async function createRendererContext(canvas: HTMLCanvasElement): Promise<
   const forward = new THREE.Vector3();
   const right = new THREE.Vector3();
   let isUserOrbiting = false;
+  let isPhotoMode = false;
+  let isSpacePanning = false;
+
+  interface FocusTween {
+    startTarget: THREE.Vector3;
+    endTarget: THREE.Vector3;
+    elapsed: number;
+    duration: number;
+  }
+  let focusTween: FocusTween | null = null;
+  const tmpFocusTarget = new THREE.Vector3();
+  const tmpFocusDelta = new THREE.Vector3();
+
+  const applyMouseButtons = () => {
+    controls.mouseButtons = {
+      LEFT: isSpacePanning
+        ? THREE.MOUSE.PAN
+        : isPhotoMode
+          ? THREE.MOUSE.ROTATE
+          : (null as unknown as THREE.MOUSE),
+      MIDDLE: THREE.MOUSE.PAN,
+      RIGHT: THREE.MOUSE.ROTATE,
+    };
+  };
 
   controls.addEventListener("start", () => {
     isUserOrbiting = true;
+    focusTween = null;
   });
   controls.addEventListener("end", () => {
     isUserOrbiting = false;
   });
 
   const setPhotoModeCamera = (enabled: boolean) => {
+    isPhotoMode = enabled;
     if (enabled) {
       // Unlock lower horizon-level diorama angles & closer macro shots
       controls.minDistance = 5.5;
       controls.maxDistance = 56;
       controls.maxPolarAngle = Math.PI * 0.485;
       controls.minPolarAngle = Math.PI * 0.08;
-      // Allow left-drag to orbit effortlessly while in Photo Mode
-      controls.mouseButtons = {
-        LEFT: THREE.MOUSE.ROTATE,
-        MIDDLE: THREE.MOUSE.DOLLY,
-        RIGHT: THREE.MOUSE.ROTATE,
-      };
     } else {
       controls.minDistance = 10;
       controls.maxDistance = 46;
       controls.maxPolarAngle = Math.PI * 0.43;
       controls.minPolarAngle = Math.PI * 0.14;
-      controls.mouseButtons = {
-        LEFT: null as unknown as THREE.MOUSE,
-        MIDDLE: THREE.MOUSE.DOLLY,
-        RIGHT: THREE.MOUSE.ROTATE,
-      };
     }
+    applyMouseButtons();
     controls.update();
+  };
+
+  const setSpacePanMode = (enabled: boolean) => {
+    if (isSpacePanning === enabled) return;
+    isSpacePanning = enabled;
+    applyMouseButtons();
+  };
+
+  const focusOn = (x: number, y: number, z: number, immediate = false) => {
+    const clampedX = THREE.MathUtils.clamp(x, -24, 24);
+    const clampedZ = THREE.MathUtils.clamp(z, -24, 24);
+    if (immediate) {
+      focusTween = null;
+      tmpFocusDelta.set(
+        clampedX - controls.target.x,
+        y - controls.target.y,
+        clampedZ - controls.target.z,
+      );
+      controls.target.set(clampedX, y, clampedZ);
+      camera.position.add(tmpFocusDelta);
+      return;
+    }
+    focusTween = {
+      startTarget: controls.target.clone(),
+      endTarget: new THREE.Vector3(clampedX, y, clampedZ),
+      elapsed: 0,
+      duration: 0.35,
+    };
+  };
+
+  const updateCameraFocus = (dt: number) => {
+    if (!focusTween) return;
+    focusTween.elapsed += dt;
+    const t = Math.min(1, focusTween.elapsed / focusTween.duration);
+    // Smooth ease-out cubic
+    const eased = 1 - (1 - t) ** 3;
+    tmpFocusTarget.lerpVectors(focusTween.startTarget, focusTween.endTarget, eased);
+    tmpFocusDelta.copy(tmpFocusTarget).sub(controls.target);
+    controls.target.copy(tmpFocusTarget);
+    camera.position.add(tmpFocusDelta);
+    if (t >= 1) {
+      focusTween = null;
+    }
   };
 
   const updateTurntable = (dt: number, enabled: boolean, keys: Set<string>) => {
@@ -496,19 +563,28 @@ export async function createRendererContext(canvas: HTMLCanvasElement): Promise<
     if (keys.has("KeyA") || keys.has("ArrowLeft")) move.sub(right);
 
     if (move.lengthSq() > 0) {
+      focusTween = null;
       move.normalize().multiplyScalar(panSpeed);
       controls.target.add(move);
       camera.position.add(move);
-      // Clamp camera target to island bounds
-      controls.target.x = THREE.MathUtils.clamp(controls.target.x, -22, 22);
-      controls.target.z = THREE.MathUtils.clamp(controls.target.z, -22, 22);
     }
 
     if (keys.has("KeyQ") || keys.has("KeyE")) {
+      focusTween = null;
       const angle = keys.has("KeyQ") ? rotSpeed : -rotSpeed;
       const offset = camera.position.clone().sub(controls.target);
       offset.applyAxisAngle(THREE.Object3D.DEFAULT_UP, angle);
       camera.position.copy(controls.target).add(offset);
+    }
+
+    // Clamp camera target to island bounds (also guards Space/middle/touch panning)
+    const clampedX = THREE.MathUtils.clamp(controls.target.x, -24, 24);
+    const clampedZ = THREE.MathUtils.clamp(controls.target.z, -24, 24);
+    if (clampedX !== controls.target.x || clampedZ !== controls.target.z) {
+      camera.position.x += clampedX - controls.target.x;
+      camera.position.z += clampedZ - controls.target.z;
+      controls.target.x = clampedX;
+      controls.target.z = clampedZ;
     }
   };
 
@@ -530,6 +606,9 @@ export async function createRendererContext(canvas: HTMLCanvasElement): Promise<
     setAtmosphere,
     updateAtmosphere,
     setPhotoModeCamera,
+    setSpacePanMode,
+    focusOn,
+    updateCameraFocus,
     updateTurntable,
     updateKeyboardPan,
   };
