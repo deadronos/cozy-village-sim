@@ -31,13 +31,62 @@ import {
   type GridTile,
   type IslandConfig,
   type ResourceBag,
+  type ResourcePropType,
   type Season,
+  type TerrainType,
   type TimeOfDay,
   type VillagerInstance,
   type VillagerJob,
   type VillagerTraitId,
 } from "./types.ts";
 import type { IslandWorld } from "./world.ts";
+
+const MAX_UNDO_HISTORY = 20;
+
+type UndoEntry =
+  | {
+      type: "place_building";
+      buildingId: string;
+      kind: BuildingKind;
+      gx: number;
+      gz: number;
+      spentCost: Partial<ResourceBag>;
+      prevProp: ResourcePropType;
+      prevPropWasPlanted: boolean;
+      clearedBonus: Partial<ResourceBag>;
+    }
+  | {
+      type: "paint";
+      gx: number;
+      gz: number;
+      paint: "path" | "farm" | "meadow" | "tree";
+      prevTerrain: TerrainType;
+      prevCropStage: number;
+      prevProp: ResourcePropType;
+      prevPropWasPlanted: boolean;
+    }
+  | {
+      type: "demolish_building";
+      kind: BuildingKind;
+      gx: number;
+      gz: number;
+      rotation: number;
+      constructed: boolean;
+      buildProgress: number;
+      level: number;
+      refund: Partial<ResourceBag>;
+      worker?: { name: string; trait: VillagerTraitId; job: VillagerJob };
+    }
+  | {
+      type: "demolish_tile";
+      gx: number;
+      gz: number;
+      prevTerrain: TerrainType;
+      prevCropStage: number;
+      prevProp: ResourcePropType;
+      prevPropWasPlanted: boolean;
+      label: string;
+    };
 
 const VILLAGER_NAMES = [
   "Pip",
@@ -244,6 +293,7 @@ export class VillageSimulation {
   private housingEmoteTimer = 0;
   private weatherSpawnTimer = 0;
   private seasonCycleTimer = 0;
+  private undoStack: UndoEntry[] = [];
 
   // Scratch math objects & cached viewport size to avoid per-frame allocations
   private tmpProjVec = new THREE.Vector3();
@@ -707,14 +757,19 @@ export class VillageSimulation {
     // Clear any tree/rock on the tile (refund wood only for naturally grown trees, not freshly planted ones)
     const tile = this.world.getTile(gx, gz);
     const tileKey = this.tileKey(gx, gz);
+    const prevProp: ResourcePropType = tile?.prop ?? null;
+    const prevPropWasPlanted = this.plantedTreeTiles.has(tileKey);
+    const clearedBonus: Partial<ResourceBag> = {};
     if (tile?.prop === "tree_pine" || tile?.prop === "tree_oak") {
-      if (!this.plantedTreeTiles.has(tileKey)) {
+      if (!prevPropWasPlanted) {
         this.resources.wood += 2;
+        clearedBonus.wood = 2;
       }
       this.plantedTreeTiles.delete(tileKey);
       this.world.setTileProp(gx, gz, null);
     } else if (tile?.prop === "rock") {
       this.resources.stone += 2;
+      clearedBonus.stone = 2;
       this.world.setTileProp(gx, gz, null);
     } else if (tile?.prop === "stump") {
       this.plantedTreeTiles.delete(tileKey);
@@ -724,7 +779,18 @@ export class VillageSimulation {
 
     const finalRot = def.shoreOnly ? this.world.getWaterFacingRotation(gx, gz) : rotation;
     this.releaseTileClaimAt(gx, gz);
-    this.spawnBuilding(kind, gx, gz, finalRot, def.buildTime === 0);
+    const inst = this.spawnBuilding(kind, gx, gz, finalRot, def.buildTime === 0);
+    this.pushUndo({
+      type: "place_building",
+      buildingId: inst.id,
+      kind,
+      gx,
+      gz,
+      spentCost: { ...def.cost },
+      prevProp,
+      prevPropWasPlanted,
+      clearedBonus,
+    });
     if (kind === "bridge" || kind === "fishing_dock") {
       this.syncWaterPilings();
     }
@@ -1114,15 +1180,24 @@ export class VillageSimulation {
     return true;
   }
 
-  public demolishAt(gx: number, gz: number): boolean {
+  public demolishAt(gx: number, gz: number, options?: { allowBuildings?: boolean }): boolean {
     const tile = this.world.getTile(gx, gz);
     if (!tile) return false;
 
     if (tile.buildingId) {
+      if (options?.allowBuildings === false) return false;
       const idx = this.buildings.findIndex((b) => b.id === tile.buildingId);
       if (idx === -1) return false;
       const b = this.buildings[idx]!;
       if (b.kind === "town_hall") return false; // Protect Town Hall
+
+      let savedWorker: { name: string; trait: VillagerTraitId; job: VillagerJob } | undefined;
+      if (b.workerId) {
+        const w = this.villagersById.get(b.workerId);
+        if (w) {
+          savedWorker = { name: w.name, trait: w.trait, job: w.job };
+        }
+      }
 
       this.scene.remove(b.mesh);
       tile.buildingId = null;
@@ -1155,6 +1230,18 @@ export class VillageSimulation {
           refundParts.push(`+${amt} ${RESOURCE_ICONS[key]}`);
         }
       }
+      this.pushUndo({
+        type: "demolish_building",
+        kind: b.kind,
+        gx,
+        gz,
+        rotation: b.rotation,
+        constructed: b.constructed,
+        buildProgress: b.buildProgress,
+        level: b.level,
+        refund,
+        worker: savedWorker,
+      });
       const pos = this.world.gridToWorld(gx, gz);
       if (refundParts.length > 0) {
         this.spawnPopup(
@@ -1184,12 +1271,28 @@ export class VillageSimulation {
     }
 
     if (tile.prop) {
-      this.plantedTreeTiles.delete(this.tileKey(gx, gz));
+      const tileKey = this.tileKey(gx, gz);
+      const prevProp = tile.prop;
+      const prevPropWasPlanted = this.plantedTreeTiles.has(tileKey);
+      const label =
+        prevProp === "rock" ? "clear rock" : prevProp === "stump" ? "clear stump" : "clear tree";
+      this.pushUndo({
+        type: "demolish_tile",
+        gx,
+        gz,
+        prevTerrain: tile.terrain,
+        prevCropStage: tile.cropStage,
+        prevProp,
+        prevPropWasPlanted,
+        label,
+      });
+      this.plantedTreeTiles.delete(tileKey);
       this.regrowingStumps.delete(tile);
       this.world.setTileProp(gx, gz, null);
       this.releaseTileClaimAt(gx, gz);
       this.navVersion++;
       this.audio.playDemolish();
+      this.onStateChanged?.();
       return true;
     }
 
@@ -1197,6 +1300,18 @@ export class VillageSimulation {
       !tile.hasSteps &&
       (tile.terrain === "path" || tile.terrain === "farm" || tile.terrain === "meadow")
     ) {
+      const prevTerrain = tile.terrain;
+      const prevCropStage = tile.cropStage;
+      this.pushUndo({
+        type: "demolish_tile",
+        gx,
+        gz,
+        prevTerrain,
+        prevCropStage,
+        prevProp: null,
+        prevPropWasPlanted: false,
+        label: `clear ${prevTerrain}`,
+      });
       this.growingFarms.delete(tile);
       this.lastUploadedCropStage.delete(tile);
       this.world.setTileTerrain(gx, gz, "grass");
@@ -1221,6 +1336,12 @@ export class VillageSimulation {
       return false;
     }
 
+    const tileKey = this.tileKey(gx, gz);
+    const prevTerrain = tile.terrain;
+    const prevCropStage = tile.cropStage;
+    const prevProp = tile.prop;
+    const prevPropWasPlanted = this.plantedTreeTiles.has(tileKey);
+
     if (paint === "tree") {
       if (tile.prop) return false;
       if (tile.terrain !== "grass" && tile.terrain !== "meadow") {
@@ -1229,15 +1350,26 @@ export class VillageSimulation {
         this.world.setTileTerrain(gx, gz, "grass");
       }
       this.world.setTileProp(gx, gz, Math.random() < 0.5 ? "tree_pine" : "tree_oak");
-      this.plantedTreeTiles.add(this.tileKey(gx, gz));
+      this.plantedTreeTiles.add(tileKey);
+      this.pushUndo({
+        type: "paint",
+        gx,
+        gz,
+        paint,
+        prevTerrain,
+        prevCropStage,
+        prevProp,
+        prevPropWasPlanted,
+      });
       this.navVersion++;
       this.audio.playPaint();
+      this.onStateChanged?.();
       return true;
     }
 
     if (tile.terrain === paint) return false;
     if (tile.prop) {
-      this.plantedTreeTiles.delete(this.tileKey(gx, gz));
+      this.plantedTreeTiles.delete(tileKey);
       this.regrowingStumps.delete(tile);
       this.world.setTileProp(gx, gz, null);
     }
@@ -1250,10 +1382,237 @@ export class VillageSimulation {
       this.growingFarms.delete(tile);
       this.lastUploadedCropStage.delete(tile);
     }
+    this.pushUndo({
+      type: "paint",
+      gx,
+      gz,
+      paint,
+      prevTerrain,
+      prevCropStage,
+      prevProp,
+      prevPropWasPlanted,
+    });
     this.navVersion++;
     this.audio.playPaint();
     this.onStateChanged?.();
     return true;
+  }
+
+  private pushUndo(entry: UndoEntry): void {
+    this.undoStack.push(entry);
+    if (this.undoStack.length > MAX_UNDO_HISTORY) {
+      this.undoStack.shift();
+    }
+  }
+
+  public canUndo(): boolean {
+    return this.undoStack.length > 0;
+  }
+
+  public getUndoCount(): number {
+    return this.undoStack.length;
+  }
+
+  public undoLastAction(): { ok: boolean; label?: string } {
+    while (this.undoStack.length > 0) {
+      const entry = this.undoStack.pop()!;
+      const result = this.applyUndoEntry(entry);
+      if (result.ok) {
+        this.onStateChanged?.();
+        return result;
+      }
+    }
+    this.onStateChanged?.();
+    return { ok: false };
+  }
+
+  private applyUndoEntry(entry: UndoEntry): { ok: boolean; label?: string } {
+    const tile = this.world.getTile(entry.gx, entry.gz);
+    if (!tile) return { ok: false };
+    const pos = this.world.gridToWorld(entry.gx, entry.gz);
+    const tileKey = this.tileKey(entry.gx, entry.gz);
+
+    if (entry.type === "place_building") {
+      const b = this.buildingsById.get(entry.buildingId);
+      if (!b || tile.buildingId !== entry.buildingId) return { ok: false };
+
+      this.scene.remove(b.mesh);
+      tile.buildingId = null;
+      tile.hasBridge = false;
+      const idx = this.buildings.indexOf(b);
+      if (idx !== -1) this.buildings.splice(idx, 1);
+      this.buildingsById.delete(b.id);
+
+      if (b.workerId) {
+        this.releaseVillagerClaim(b.workerId);
+        const vIdx = this.villagers.findIndex((v) => v.id === b.workerId);
+        if (vIdx !== -1) {
+          this.scene.remove(this.villagers[vIdx]!.mesh);
+          this.villagers.splice(vIdx, 1);
+        }
+        this.villagersById.delete(b.workerId);
+        if (this.selectedVillagerId === b.workerId) this.selectedVillagerId = null;
+      }
+      if (this.selectedBuildingId === b.id) this.selectedBuildingId = null;
+      this.releaseTileClaimAt(entry.gx, entry.gz);
+
+      for (const key of RESOURCE_KEYS) {
+        const spent = entry.spentCost[key] ?? 0;
+        const bonus = entry.clearedBonus[key] ?? 0;
+        this.resources[key] = Math.max(0, this.resources[key] + spent - bonus);
+      }
+
+      if (entry.prevProp) {
+        this.world.setTileProp(entry.gx, entry.gz, entry.prevProp);
+        if (entry.prevPropWasPlanted) {
+          this.plantedTreeTiles.add(tileKey);
+        }
+        if (entry.prevProp === "stump") {
+          this.regrowingStumps.add(tile);
+        }
+      }
+
+      if (entry.kind === "bridge" || entry.kind === "fishing_dock") {
+        this.syncWaterPilings();
+      }
+      this.navVersion++;
+      this.audio.playDemolish();
+      const label = BUILDING_DEFS[entry.kind].name;
+      this.spawnPopup(pos.x, tile.elevation + 1.4, pos.z, `↩️ Undid ${label}`, "#ffe484");
+      return { ok: true, label };
+    }
+
+    if (entry.type === "paint" || entry.type === "demolish_tile") {
+      if (tile.buildingId || tile.hasSteps) return { ok: false };
+
+      if (tile.terrain !== entry.prevTerrain) {
+        this.world.setTileTerrain(entry.gx, entry.gz, entry.prevTerrain);
+      }
+      if (entry.prevTerrain === "farm") {
+        tile.cropStage = entry.prevCropStage;
+        this.uploadCropVisual(tile, true);
+        this.trackFarmTile(tile);
+      } else {
+        this.growingFarms.delete(tile);
+        this.lastUploadedCropStage.delete(tile);
+      }
+
+      if (tile.prop !== entry.prevProp) {
+        this.plantedTreeTiles.delete(tileKey);
+        this.regrowingStumps.delete(tile);
+        this.world.setTileProp(entry.gx, entry.gz, entry.prevProp);
+      }
+      if (entry.prevProp && entry.prevPropWasPlanted) {
+        this.plantedTreeTiles.add(tileKey);
+      }
+      if (entry.prevProp === "stump") {
+        this.regrowingStumps.add(tile);
+      }
+
+      this.releaseTileClaimAt(entry.gx, entry.gz);
+      this.navVersion++;
+      this.audio.playPaint();
+      const label = entry.type === "paint" ? `paint ${entry.paint}` : entry.label;
+      this.spawnPopup(pos.x, tile.elevation + 1.2, pos.z, `↩️ Undid ${label}`, "#ffe484");
+      return { ok: true, label };
+    }
+
+    if (entry.type === "demolish_building") {
+      if (tile.buildingId || tile.hasSteps) return { ok: false };
+      if (tile.prop) {
+        this.plantedTreeTiles.delete(tileKey);
+        this.regrowingStumps.delete(tile);
+        this.world.setTileProp(entry.gx, entry.gz, null);
+      }
+
+      for (const key of RESOURCE_KEYS) {
+        const refunded = entry.refund[key] ?? 0;
+        if (refunded > 0) {
+          this.resources[key] = Math.max(0, this.resources[key] - refunded);
+        }
+      }
+
+      const inst = this.spawnBuilding(
+        entry.kind,
+        entry.gx,
+        entry.gz,
+        entry.rotation,
+        entry.constructed,
+        true,
+      );
+      inst.buildProgress = entry.buildProgress;
+      inst.level = entry.level;
+      syncBuildingUpgradeVisuals(inst);
+
+      if (entry.constructed && entry.worker) {
+        const id = `v_${this.nextId++}`;
+        const { group, toolMesh } = this.assets.createVillagerMesh(entry.worker.job);
+        const spawnTile = this.findWalkableAdjacentTile(inst.gx, inst.gz) ?? {
+          gx: inst.gx,
+          gz: inst.gz,
+        };
+        const spawnPos = this.world.gridToWorld(spawnTile.gx, spawnTile.gz);
+        const tileElev = this.world.getTile(spawnTile.gx, spawnTile.gz)?.elevation ?? 0;
+        group.position.set(spawnPos.x, tileElev, spawnPos.z);
+        group.userData = { villagerId: id, baseY: tileElev };
+        this.scene.add(group);
+
+        const villager: VillagerInstance = {
+          id,
+          name: entry.worker.name,
+          trait: entry.worker.trait,
+          job: entry.worker.job,
+          homeBuildingId: inst.id,
+          x: spawnPos.x,
+          z: spawnPos.z,
+          targetX: spawnPos.x,
+          targetZ: spawnPos.z,
+          path: [],
+          pathNavVersion: this.navVersion,
+          state: "idle",
+          taskKind: "work",
+          socialHubId: null,
+          pathBlocked: false,
+          sepX: 0,
+          sepZ: 0,
+          statusText: `Ready as ${JOB_META[entry.worker.job].label}`,
+          workTimer: 0,
+          targetTile: null,
+          targetBuildingId: null,
+          carrying: null,
+          carryingAmount: 0,
+          mesh: group,
+          toolMesh,
+          carryMesh: null,
+          lastCarryKey: null,
+          walkPhase: Math.random() * 6.28,
+          chatCooldown: 5 + Math.random() * 6,
+          waitEmoteTimer: 3 + Math.random() * 4,
+        };
+        inst.workerId = id;
+        this.villagers.push(villager);
+        this.villagersById.set(id, villager);
+      } else if (entry.constructed) {
+        this.tryAssignWorker(inst);
+      }
+
+      if (entry.kind === "bridge" || entry.kind === "fishing_dock") {
+        this.syncWaterPilings();
+      }
+      this.navVersion++;
+      this.audio.playPlace();
+      const label = `remove ${BUILDING_DEFS[entry.kind].name}`;
+      this.spawnPopup(
+        pos.x,
+        tile.elevation + 1.5,
+        pos.z,
+        `↩️ Restored ${BUILDING_DEFS[entry.kind].name}`,
+        "#ffe484",
+      );
+      return { ok: true, label };
+    }
+
+    return { ok: false };
   }
 
   private pickVillagerName(): string {
@@ -3277,6 +3636,7 @@ export class VillageSimulation {
     this.walkableComponentsNavVersion = -1;
     this.selectedBuildingId = null;
     this.selectedVillagerId = null;
+    this.undoStack = [];
   }
 
   public startNewIsland(config: IslandConfig): void {
