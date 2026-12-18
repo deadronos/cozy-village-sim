@@ -772,9 +772,9 @@ export class CozyHud {
     const hintText = this.getHintText();
 
     this.root.innerHTML = `
-      <div class="hud-top">
-        <div style="display:flex;flex-direction:column;align-items:flex-start;">
-          <div class="glass-bar">
+      <div class="hud-upper">
+        <div class="hud-top">
+          <div class="glass-bar hud-status-bar">
             <div class="title-pill">
               <span>🏡 Meadowbrook</span>
               <button class="seed-pill" data-open-island="1" data-seed-pill="1" title="${ARCHETYPE_META[cfg.archetype].label} · ${BIOME_META[cfg.biome].label} (Click to generate new island)">${ARCHETYPE_META[cfg.archetype].icon} ${this.escapeHtml(cfg.seed)}</button>
@@ -793,34 +793,35 @@ export class CozyHud {
               <div class="res-item res-item--season" data-season-item="1" data-season-key="${season}" title="${seasonMeta.label}: ${seasonMeta.effectDetail}"><span data-season-icon="1">${seasonMeta.icon}</span> <span class="res-label" data-season-label="1">${seasonMeta.effectShort}</span></div>
             </div>
           </div>
-          <div class="roster-strip" data-roster-strip="1" style="${pop > 0 ? "" : "display:none;"}">
-            <div class="roster-title" data-roster-title="1">Villagers (${pop})</div>
+
+          <div class="glass-bar controls-group">
+            <button class="icon-btn ${tod === "morning" ? "active" : ""}" data-tod="morning" title="Morning sun" aria-label="Morning sun">☀️</button>
+            <button class="icon-btn ${tod === "golden" ? "active" : ""}" data-tod="golden" title="Golden hour" aria-label="Golden hour">🌅</button>
+            <button class="icon-btn ${tod === "dusk" ? "active" : ""}" data-tod="dusk" title="Cozy dusk & nightlife" aria-label="Cozy dusk and nightlife">🌙</button>
+            <span class="controls-sep">|</span>
+            ${SEASON_ORDER.map(
+              (s) =>
+                `<button class="icon-btn ${season === s ? "active" : ""}" data-season="${s}" title="${SEASON_META[s].label} — ${SEASON_META[s].effectDetail}" aria-label="${SEASON_META[s].label} season">${SEASON_META[s].icon}</button>`,
+            ).join("")}
+            <button class="icon-btn ${this.sim.autoSeason ? "active" : ""}" data-autoseason="1" title="Auto-cycle seasons" aria-label="Toggle automatic season cycling">🔄</button>
+            <span class="controls-sep">|</span>
+            <button class="icon-btn ${this.sim.speedMultiplier === 0 ? "active" : ""}" data-speed="0" title="Pause (0 / Space)" aria-label="Pause simulation">⏸</button>
+            <button class="icon-btn ${this.sim.speedMultiplier === 1 ? "active" : ""}" data-speed="1" title="Normal speed (1)" aria-label="Normal speed (1x)">1x</button>
+            <button class="icon-btn ${this.sim.speedMultiplier === 2 ? "active" : ""}" data-speed="2" title="Fast speed (2)" aria-label="Fast speed (2x)">2x</button>
+            <button class="icon-btn ${this.sim.speedMultiplier === 3 ? "active" : ""}" data-speed="3" title="Turbo speed (3)" aria-label="Turbo speed (3x)">3x</button>
+            <span class="controls-sep">|</span>
+            <button class="icon-btn" data-undo="1" title="Undo last action (Cmd/Ctrl+Z)" aria-label="Undo last action" ${this.sim.canUndo() ? "" : "disabled"}>↩️</button>
+            <button class="icon-btn" data-mute="1" title="Mute / unmute all audio" aria-label="${this.audio.muted ? "Unmute audio" : "Mute audio"}">${this.audio.muted ? "🔇" : "🔊"}</button>
+            <button class="icon-btn ${this.audioPopoverOpen ? "active" : ""}" data-audio-menu="1" title="Ambient & SFX audio controls" aria-label="Ambient and SFX audio controls">🎚️</button>
+            <button class="icon-btn icon-btn--badged ${this.journalModalOpen ? "active" : ""}" data-open-journal="1" title="Village Milestones & Landmarks Journal" aria-label="Open Village Milestones Journal">📖<span class="nav-badge" data-journal-badge="1" style="${this.unreadMilestones > 0 ? "" : "display:none;"}">${this.unreadMilestones}</span></button>
+            <button class="icon-btn ${this.photoMode ? "active" : ""}" data-photo-mode="1" title="Photo Mode & Diorama Postcards (H)" aria-label="Toggle Photo Mode">📷</button>
+            <button class="icon-btn ${this.newIslandModalOpen ? "active" : ""}" data-open-island="1" title="New Island & Map Seed Generator" aria-label="Open New Island and Map Seed generator">🗺️</button>
+            <button class="icon-btn ${this.saveModalOpen ? "active" : ""}" data-open-save="1" title="Save, Load & Share JSON" aria-label="Open Save, Load, and Share menu">💾</button>
           </div>
         </div>
 
-        <div class="glass-bar controls-group">
-          <button class="icon-btn ${tod === "morning" ? "active" : ""}" data-tod="morning" title="Morning sun" aria-label="Morning sun">☀️</button>
-          <button class="icon-btn ${tod === "golden" ? "active" : ""}" data-tod="golden" title="Golden hour" aria-label="Golden hour">🌅</button>
-          <button class="icon-btn ${tod === "dusk" ? "active" : ""}" data-tod="dusk" title="Cozy dusk & nightlife" aria-label="Cozy dusk and nightlife">🌙</button>
-          <span style="opacity:0.25">|</span>
-          ${SEASON_ORDER.map(
-            (s) =>
-              `<button class="icon-btn ${season === s ? "active" : ""}" data-season="${s}" title="${SEASON_META[s].label} — ${SEASON_META[s].effectDetail}" aria-label="${SEASON_META[s].label} season">${SEASON_META[s].icon}</button>`,
-          ).join("")}
-          <button class="icon-btn ${this.sim.autoSeason ? "active" : ""}" data-autoseason="1" title="Auto-cycle seasons" aria-label="Toggle automatic season cycling">🔄</button>
-          <span style="opacity:0.25">|</span>
-          <button class="icon-btn ${this.sim.speedMultiplier === 0 ? "active" : ""}" data-speed="0" title="Pause (0 / Space)" aria-label="Pause simulation">⏸</button>
-          <button class="icon-btn ${this.sim.speedMultiplier === 1 ? "active" : ""}" data-speed="1" title="Normal speed (1)" aria-label="Normal speed (1x)">1x</button>
-          <button class="icon-btn ${this.sim.speedMultiplier === 2 ? "active" : ""}" data-speed="2" title="Fast speed (2)" aria-label="Fast speed (2x)">2x</button>
-          <button class="icon-btn ${this.sim.speedMultiplier === 3 ? "active" : ""}" data-speed="3" title="Turbo speed (3)" aria-label="Turbo speed (3x)">3x</button>
-          <span style="opacity:0.25">|</span>
-          <button class="icon-btn" data-undo="1" title="Undo last action (Cmd/Ctrl+Z)" aria-label="Undo last action" ${this.sim.canUndo() ? "" : "disabled"}>↩️</button>
-          <button class="icon-btn" data-mute="1" title="Mute / unmute all audio" aria-label="${this.audio.muted ? "Unmute audio" : "Mute audio"}">${this.audio.muted ? "🔇" : "🔊"}</button>
-          <button class="icon-btn ${this.audioPopoverOpen ? "active" : ""}" data-audio-menu="1" title="Ambient & SFX audio controls" aria-label="Ambient and SFX audio controls">🎚️</button>
-          <button class="icon-btn icon-btn--badged ${this.journalModalOpen ? "active" : ""}" data-open-journal="1" title="Village Milestones & Landmarks Journal" aria-label="Open Village Milestones Journal">📖<span class="nav-badge" data-journal-badge="1" style="${this.unreadMilestones > 0 ? "" : "display:none;"}">${this.unreadMilestones}</span></button>
-          <button class="icon-btn ${this.photoMode ? "active" : ""}" data-photo-mode="1" title="Photo Mode & Diorama Postcards (H)" aria-label="Toggle Photo Mode">📷</button>
-          <button class="icon-btn ${this.newIslandModalOpen ? "active" : ""}" data-open-island="1" title="New Island & Map Seed Generator" aria-label="Open New Island and Map Seed generator">🗺️</button>
-          <button class="icon-btn ${this.saveModalOpen ? "active" : ""}" data-open-save="1" title="Save, Load & Share JSON" aria-label="Open Save, Load, and Share menu">💾</button>
+        <div class="roster-strip" data-roster-strip="1" style="${pop > 0 ? "" : "display:none;"}">
+          <div class="roster-title" data-roster-title="1">Villagers (${pop})</div>
         </div>
       </div>
 
