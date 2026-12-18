@@ -1,6 +1,11 @@
 import * as THREE from "three";
 import type { AssetLibrary } from "./assets.ts";
 import type { CozyAudio } from "./audio.ts";
+import {
+  animateBuildingUpgradeAccents,
+  createCarriedResourceMesh,
+  syncBuildingUpgradeVisuals,
+} from "./decorations.ts";
 import { findGridPath, gridPathToWorldWaypoints, type PathOptions } from "./pathfinding.ts";
 import { SAVE_SCHEMA_VERSION, type VillageSaveData } from "./storage.ts";
 import {
@@ -71,11 +76,30 @@ interface Particle {
 
 interface WeatherParticle {
   mesh: THREE.Mesh;
+  material: THREE.MeshStandardMaterial;
+  kind: "firefly" | "fall";
   vx: number;
   vy: number;
   vz: number;
   phase: number;
+  baseY: number;
+  bobAmp: number;
+  bobFreq: number;
+  life: number;
+  maxLife: number;
+  baseEmissive: number;
+  fadeOut: number;
 }
+
+const CHIMNEY_OFFSETS: Partial<
+  Record<BuildingKind, { x: number; y: number; z: number; color: number }>
+> = {
+  town_hall: { x: 0.42, y: 2.17, z: -0.35, color: 0xf2f4f7 },
+  cottage: { x: 0.32, y: 1.77, z: -0.22, color: 0xf2f4f7 },
+  smithy: { x: -0.34, y: 2.27, z: -0.36, color: 0xff9f59 },
+  bakery: { x: 0.58, y: 1.72, z: -0.24, color: 0xfff3dc },
+  tavern: { x: 0.46, y: 2.75, z: -0.36, color: 0xf2f4f7 },
+};
 
 const SEASON_CYCLE: readonly Season[] = ["spring", "summer", "autumn", "winter"];
 
@@ -384,7 +408,7 @@ export class VillageSimulation {
       popAnim: 0,
     };
 
-    this.applyAtmosphereToBuilding(inst);
+    this.applyAtmosphereToBuilding(inst, true);
 
     if (tile) {
       tile.buildingId = id;
@@ -412,7 +436,7 @@ export class VillageSimulation {
   public setTimeOfDay(tod: TimeOfDay): void {
     this.timeOfDay = tod;
     for (const b of this.buildings) {
-      this.applyAtmosphereToBuilding(b);
+      this.applyAtmosphereToBuilding(b, false);
     }
     this.onAtmosphereChanged?.(this.timeOfDay, this.season);
   }
@@ -421,20 +445,34 @@ export class VillageSimulation {
     this.season = season;
     this.world.setSeason(season);
     for (const b of this.buildings) {
-      this.applyAtmosphereToBuilding(b);
+      this.applyAtmosphereToBuilding(b, false);
     }
     this.onAtmosphereChanged?.(this.timeOfDay, this.season);
     this.onStateChanged?.();
   }
 
-  private applyAtmosphereToBuilding(b: BuildingInstance): void {
-    const isDusk = this.timeOfDay === "dusk";
-    const isGolden = this.timeOfDay === "golden";
+  private getTargetBuildingLightIntensity(b: BuildingInstance): number {
+    if (this.timeOfDay === "dusk") return b.kind === "lantern" ? 2.6 : 2.0;
+    if (this.timeOfDay === "golden") return 0.45;
+    return 0.0;
+  }
+
+  private getTargetGlowEmissive(): number {
+    if (this.timeOfDay === "dusk") return 2.6;
+    if (this.timeOfDay === "golden") return 1.3;
+    return 0.65;
+  }
+
+  private applyAtmosphereToBuilding(b: BuildingInstance, immediate = true): void {
     const isWinter = this.season === "winter";
+    const targetLight = this.getTargetBuildingLightIntensity(b);
+    const targetEmissive = this.getTargetGlowEmissive();
 
     if (b.light) {
-      const targetIntensity = isDusk ? (b.kind === "lantern" ? 2.6 : 2.0) : isGolden ? 0.45 : 0.0;
-      b.light.intensity = targetIntensity;
+      b.light.userData["targetIntensity"] = targetLight;
+      if (immediate) {
+        b.light.intensity = targetLight;
+      }
     }
 
     b.mesh.traverse((child) => {
@@ -457,7 +495,10 @@ export class VillageSimulation {
           child.userData["glowCloned"] = true;
         }
         const m = child.material as THREE.MeshStandardMaterial;
-        m.emissiveIntensity = isDusk ? 2.6 : isGolden ? 1.3 : 0.65;
+        child.userData["targetEmissive"] = targetEmissive;
+        if (immediate) {
+          m.emissiveIntensity = targetEmissive;
+        }
       }
 
       // Frosted snow-capped roofs in Winter
@@ -473,13 +514,59 @@ export class VillageSimulation {
           ).color.getHex();
         }
         const m = child.material as THREE.MeshStandardMaterial;
-        const orig = new THREE.Color(child.userData["roofOrigColor"] as number);
+        const targetColor = new THREE.Color(child.userData["roofOrigColor"] as number);
         if (isWinter) {
-          orig.lerp(new THREE.Color(0xeef5fa), 0.62);
+          targetColor.lerp(new THREE.Color(0xeef5fa), 0.62);
         }
-        m.color.copy(orig);
+        child.userData["targetRoofColor"] = targetColor.getHex();
+        if (immediate) {
+          m.color.copy(targetColor);
+        }
       }
     });
+  }
+
+  private updateBuildingAtmosphereTransitions(dt: number): void {
+    const blend = 1 - Math.exp(-dt * 3.4);
+    const tmpColor = new THREE.Color();
+    for (const b of this.buildings) {
+      if (b.light) {
+        const target = b.light.userData["targetIntensity"] as number | undefined;
+        if (target !== undefined && Math.abs(b.light.intensity - target) > 0.004) {
+          b.light.intensity = THREE.MathUtils.lerp(b.light.intensity, target, blend);
+        } else if (target !== undefined) {
+          b.light.intensity = target;
+        }
+      }
+
+      b.mesh.traverse((child) => {
+        if (!(child instanceof THREE.Mesh)) return;
+        const m = child.material as THREE.MeshStandardMaterial;
+        if (!m) return;
+
+        const targetEmissive = child.userData["targetEmissive"] as number | undefined;
+        if (targetEmissive !== undefined) {
+          if (Math.abs(m.emissiveIntensity - targetEmissive) > 0.004) {
+            m.emissiveIntensity = THREE.MathUtils.lerp(m.emissiveIntensity, targetEmissive, blend);
+          } else {
+            m.emissiveIntensity = targetEmissive;
+          }
+        }
+
+        const targetRoofHex = child.userData["targetRoofColor"] as number | undefined;
+        if (targetRoofHex !== undefined) {
+          tmpColor.setHex(targetRoofHex);
+          const dr = m.color.r - tmpColor.r;
+          const dg = m.color.g - tmpColor.g;
+          const db = m.color.b - tmpColor.b;
+          if (dr * dr + dg * dg + db * db > 0.00002) {
+            m.color.lerp(tmpColor, blend);
+          } else {
+            m.color.copy(tmpColor);
+          }
+        }
+      });
+    }
   }
 
   private createBuildingVisual(
@@ -527,7 +614,8 @@ export class VillageSimulation {
     if (b.kind === "bridge" || b.kind === "fishing_dock") {
       this.syncWaterPilings();
     }
-    this.applyAtmosphereToBuilding(b);
+    this.applyAtmosphereToBuilding(b, true);
+    syncBuildingUpgradeVisuals(b);
 
     this.spawnParticles(pos.x, pos.y + 0.7, pos.z, 0xf6d56a, 10);
     this.spawnPopup(pos.x, pos.y + 1.8, pos.z, `${BUILDING_DEFS[b.kind].name} built!`, "#ffe484");
@@ -564,6 +652,7 @@ export class VillageSimulation {
     this.spend(cost);
     b.level += 1;
     b.popAnim = 0.01;
+    syncBuildingUpgradeVisuals(b);
     this.spawnParticles(
       b.mesh.position.x,
       b.mesh.position.y + 1.0,
@@ -758,6 +847,8 @@ export class VillageSimulation {
       carryingAmount: 0,
       mesh: group,
       toolMesh,
+      carryMesh: null,
+      lastCarryKey: null,
       walkPhase: Math.random() * 6.28,
       chatCooldown: 4 + Math.random() * 6,
       waitEmoteTimer: 3 + Math.random() * 4,
@@ -897,31 +988,26 @@ export class VillageSimulation {
       if (b.bladesMesh && b.constructed) {
         b.bladesMesh.rotation.z -= simDt * 1.1;
       }
+      animateBuildingUpgradeAccents(b, elapsed);
     }
 
-    // Gentle chimney smoke from cottages, town hall, smithy, bakery & tavern
+    this.updateBuildingAtmosphereTransitions(dt);
+
+    // Gentle chimney smoke from cottages, town hall, smithy, bakery & tavern (rotated with building)
     this.smokeTimer += simDt;
     if (this.smokeTimer > 0.65) {
       this.smokeTimer = 0;
       for (const b of this.buildings) {
         if (!b.constructed) continue;
-        if (
-          b.kind === "cottage" ||
-          b.kind === "town_hall" ||
-          b.kind === "smithy" ||
-          b.kind === "bakery" ||
-          b.kind === "tavern"
-        ) {
-          const isSmithy = b.kind === "smithy";
-          this.spawnParticles(
-            b.mesh.position.x + (isSmithy ? -0.3 : 0.35),
-            b.mesh.position.y + (b.kind === "tavern" ? 2.45 : isSmithy ? 2.2 : 1.75),
-            b.mesh.position.z - 0.2,
-            isSmithy ? 0xff9f59 : b.kind === "bakery" ? 0xfff3dc : 0xf2f4f7,
-            1,
-            true,
-          );
-        }
+        const chimney = CHIMNEY_OFFSETS[b.kind];
+        if (!chimney) continue;
+        const angle = b.rotation * (Math.PI / 2);
+        const cosA = Math.cos(angle);
+        const sinA = Math.sin(angle);
+        const wx = b.mesh.position.x + chimney.x * cosA + chimney.z * sinA;
+        const wy = b.mesh.position.y + chimney.y;
+        const wz = b.mesh.position.z - chimney.x * sinA + chimney.z * cosA;
+        this.spawnParticles(wx, wy, wz, chimney.color, 1, true);
       }
     }
 
@@ -974,11 +1060,12 @@ export class VillageSimulation {
   }
 
   private updateWeatherParticles(dt: number, elapsed: number): void {
+    const isFireflyWeather = this.season === "summer" && this.timeOfDay === "dusk";
     const wantsWeather =
       this.season === "winter" ||
       this.season === "autumn" ||
       this.season === "spring" ||
-      (this.season === "summer" && this.timeOfDay === "dusk");
+      isFireflyWeather;
 
     if (wantsWeather) {
       this.weatherSpawnTimer += dt;
@@ -986,7 +1073,7 @@ export class VillageSimulation {
       const maxCount = this.season === "winter" ? 90 : 48;
       if (this.weatherSpawnTimer >= interval && this.weatherParticles.length < maxCount) {
         this.weatherSpawnTimer = 0;
-        const isFirefly = this.season === "summer" && this.timeOfDay === "dusk";
+        const isFirefly = isFireflyWeather;
         const color =
           this.season === "winter"
             ? 0xf4f9ff
@@ -999,42 +1086,93 @@ export class VillageSimulation {
                   ? 0xf9b8d0
                   : 0xffe4ec
                 : 0xffe97a;
+        const baseEmissive = isFirefly ? 2.4 : 0;
         const mat = new THREE.MeshStandardMaterial({
           color,
           roughness: 0.7,
           emissive: isFirefly ? 0xffdd55 : 0x000000,
-          emissiveIntensity: isFirefly ? 2.2 : 0,
+          emissiveIntensity: baseEmissive,
+          transparent: true,
+          opacity: isFirefly ? 0.01 : 0.92,
+          depthWrite: !isFirefly,
         });
         const m = new THREE.Mesh(this.particleGeo, mat);
-        const s = this.season === "winter" ? 0.75 : isFirefly ? 0.55 : 0.85;
-        m.scale.set(s, s * 0.45, s);
-        m.position.set(
-          (Math.random() - 0.5) * 34,
-          isFirefly ? 0.8 + Math.random() * 2.4 : 11 + Math.random() * 4,
-          (Math.random() - 0.5) * 34,
-        );
+        const s = this.season === "winter" ? 0.75 : isFirefly ? 0.52 : 0.85;
+        m.scale.set(s, isFirefly ? s : s * 0.45, s);
+        const sx = (Math.random() - 0.5) * 34;
+        const sz = (Math.random() - 0.5) * 34;
+        const spawnGrid = this.world.worldToGrid(sx, sz);
+        const groundY = spawnGrid
+          ? (this.world.getTile(spawnGrid.gx, spawnGrid.gz)?.elevation ?? 0)
+          : 0;
+        const baseY = isFirefly ? groundY + 1.05 + Math.random() * 0.85 : 11 + Math.random() * 4;
+        m.position.set(sx, baseY, sz);
         this.scene.add(m);
         this.weatherParticles.push({
           mesh: m,
-          vx: isFirefly ? (Math.random() - 0.5) * 0.5 : 0.4 + Math.random() * 0.6,
-          vy: isFirefly ? 0.08 : -(0.9 + Math.random() * 0.7),
-          vz: isFirefly ? (Math.random() - 0.5) * 0.5 : 0.2 + Math.random() * 0.4,
+          material: mat,
+          kind: isFirefly ? "firefly" : "fall",
+          vx: isFirefly ? (Math.random() - 0.5) * 0.42 : 0.4 + Math.random() * 0.6,
+          vy: isFirefly ? 0 : -(0.9 + Math.random() * 0.7),
+          vz: isFirefly ? (Math.random() - 0.5) * 0.42 : 0.2 + Math.random() * 0.4,
           phase: Math.random() * 6.28,
+          baseY,
+          bobAmp: isFirefly ? 0.22 + Math.random() * 0.14 : 0,
+          bobFreq: isFirefly ? 1.5 + Math.random() * 0.9 : 0,
+          life: 0,
+          maxLife: isFirefly ? 5.5 + Math.random() * 4.5 : 18,
+          baseEmissive,
+          fadeOut: 1,
         });
       }
     }
 
     for (let i = this.weatherParticles.length - 1; i >= 0; i--) {
       const wp = this.weatherParticles[i]!;
-      wp.mesh.position.x += (wp.vx + Math.sin(elapsed * 1.8 + wp.phase) * 0.35) * dt;
-      wp.mesh.position.y += wp.vy * dt;
-      wp.mesh.position.z += (wp.vz + Math.cos(elapsed * 1.5 + wp.phase) * 0.25) * dt;
-      wp.mesh.rotation.y += dt * 1.4;
-      wp.mesh.rotation.x += dt * 0.8;
+      wp.life += dt;
 
-      if (wp.mesh.position.y < -0.2 || wp.mesh.position.y > 16 || !wantsWeather) {
-        this.scene.remove(wp.mesh);
-        this.weatherParticles.splice(i, 1);
+      const matchesCurrentWeather =
+        wantsWeather &&
+        ((wp.kind === "firefly" && isFireflyWeather) || (wp.kind === "fall" && !isFireflyWeather));
+      if (!matchesCurrentWeather) {
+        wp.fadeOut = Math.max(0, wp.fadeOut - dt * 1.6);
+      }
+
+      if (wp.kind === "firefly") {
+        // Gentle horizontal wandering + sinusoidal vertical hover around y = 0.8..2.2 above ground
+        wp.mesh.position.x += (wp.vx + Math.sin(elapsed * 1.3 + wp.phase) * 0.35) * dt;
+        wp.mesh.position.z += (wp.vz + Math.cos(elapsed * 1.1 + wp.phase) * 0.3) * dt;
+        wp.mesh.position.y = wp.baseY + Math.sin(elapsed * wp.bobFreq + wp.phase) * wp.bobAmp;
+        wp.mesh.rotation.y += dt * 1.2;
+
+        const fadeIn = Math.min(1, wp.life / 1.0);
+        const lifeFadeOut = Math.min(1, Math.max(0, (wp.maxLife - wp.life) / 1.2));
+        const twinkle = 0.68 + 0.32 * Math.sin(elapsed * 3.6 + wp.phase);
+        const alpha = fadeIn * lifeFadeOut * wp.fadeOut;
+        wp.material.opacity = alpha * 0.95;
+        wp.material.emissiveIntensity = wp.baseEmissive * twinkle * alpha;
+
+        if (wp.life >= wp.maxLife || wp.fadeOut <= 0.01) {
+          this.scene.remove(wp.mesh);
+          wp.material.dispose();
+          this.weatherParticles.splice(i, 1);
+        }
+      } else {
+        wp.mesh.position.x += (wp.vx + Math.sin(elapsed * 1.8 + wp.phase) * 0.35) * dt;
+        wp.mesh.position.y += wp.vy * dt;
+        wp.mesh.position.z += (wp.vz + Math.cos(elapsed * 1.5 + wp.phase) * 0.25) * dt;
+        wp.mesh.rotation.y += dt * 1.4;
+        wp.mesh.rotation.x += dt * 0.8;
+
+        // Smooth fade-out as falling snow/leaves/petals approach the ground
+        const groundFade = THREE.MathUtils.clamp((wp.mesh.position.y + 0.15) / 1.35, 0, 1);
+        wp.material.opacity = 0.92 * groundFade * wp.fadeOut;
+
+        if (wp.mesh.position.y < -0.15 || wp.fadeOut <= 0.01) {
+          this.scene.remove(wp.mesh);
+          wp.material.dispose();
+          this.weatherParticles.splice(i, 1);
+        }
       }
     }
   }
@@ -1099,9 +1237,30 @@ export class VillageSimulation {
     }
   }
 
+  private syncVillagerCarryVisual(v: VillagerInstance): void {
+    const shouldShow = v.state === "returning" && v.carrying !== null;
+    const key = shouldShow && v.carrying ? `${v.carrying}:${v.job}` : null;
+
+    if (key === v.lastCarryKey) return;
+    v.lastCarryKey = key;
+
+    if (v.carryMesh) {
+      v.mesh.remove(v.carryMesh);
+      v.carryMesh = null;
+    }
+
+    if (shouldShow && v.carrying) {
+      const prop = createCarriedResourceMesh(v.carrying, v.job);
+      v.mesh.add(prop);
+      v.carryMesh = prop;
+    }
+  }
+
   private updateVillager(v: VillagerInstance, dt: number, elapsed: number): void {
     const home = this.buildings.find((b) => b.id === v.homeBuildingId);
     if (!home) return;
+
+    this.syncVillagerCarryVisual(v);
 
     const toolBoost = this.getToolSpeedBonus();
     const breadBoost = this.getBreadSpeedBonus();
@@ -1195,6 +1354,7 @@ export class VillageSimulation {
             this.onStateChanged?.();
           }
           v.state = "idle";
+          this.syncVillagerCarryVisual(v);
         }
       } else {
         const step = Math.min(dist, speed * dt);
@@ -1949,6 +2109,7 @@ export class VillageSimulation {
       const inst = this.spawnBuilding(sb.kind, sb.gx, sb.gz, sb.rotation, sb.constructed, true);
       inst.buildProgress = sb.buildProgress;
       inst.level = sb.level;
+      syncBuildingUpgradeVisuals(inst);
       buildingByCoord.set(`${sb.gx},${sb.gz}`, inst);
     }
 
@@ -1989,6 +2150,8 @@ export class VillageSimulation {
         carryingAmount: 0,
         mesh: group,
         toolMesh,
+        carryMesh: null,
+        lastCarryKey: null,
         walkPhase: Math.random() * 6.28,
         chatCooldown: 5 + Math.random() * 6,
         waitEmoteTimer: 3 + Math.random() * 4,

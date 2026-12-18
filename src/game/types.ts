@@ -213,6 +213,8 @@ export interface VillagerInstance {
   carryingAmount: number;
   mesh: THREE.Group;
   toolMesh: THREE.Object3D | null;
+  carryMesh: THREE.Group | null;
+  lastCarryKey: string | null;
   walkPhase: number;
   chatCooldown: number;
   waitEmoteTimer: number;
