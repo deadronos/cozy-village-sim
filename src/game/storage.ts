@@ -1,4 +1,4 @@
-import { normalizeSeed } from "./islandGen.ts";
+import { normalizeSeed, type IslandGenerationResult } from "./islandGen.ts";
 import {
   ARCHETYPE_META,
   BIOME_META,
@@ -29,6 +29,8 @@ export interface SavedTerrainOverride {
   terrain: TerrainType;
   cropStage?: number;
 }
+
+export type PropOverridesMode = "diff" | "full";
 
 export interface SavedPropOverride {
   gx: number;
@@ -66,8 +68,10 @@ export interface VillageSaveData {
   resources: ResourceBag;
   terrainOverrides: SavedTerrainOverride[];
   propOverrides: SavedPropOverride[];
+  propOverridesMode?: PropOverridesMode;
   buildings: SavedBuilding[];
   villagers: SavedVillager[];
+  completedMilestones?: string[];
 }
 
 export interface SaveSummary {
@@ -217,6 +221,24 @@ export function validateSaveData(raw: unknown): ValidationResult {
     }
   }
 
+  const rawPropMode = obj["propOverridesMode"];
+  const propOverridesMode: PropOverridesMode | undefined =
+    rawPropMode === "diff" || rawPropMode === "full" ? rawPropMode : undefined;
+
+  let completedMilestones: string[] | undefined;
+  if (Array.isArray(obj["completedMilestones"])) {
+    const seen = new Set<string>();
+    const list: string[] = [];
+    for (const item of obj["completedMilestones"]) {
+      if (typeof item === "string" && item.trim() && !seen.has(item)) {
+        seen.add(item);
+        list.push(item.slice(0, 64));
+        if (list.length >= 64) break;
+      }
+    }
+    completedMilestones = list;
+  }
+
   const villagers: SavedVillager[] = [];
   if (Array.isArray(obj["villagers"])) {
     for (const v of obj["villagers"]) {
@@ -250,8 +272,10 @@ export function validateSaveData(raw: unknown): ValidationResult {
     resources,
     terrainOverrides,
     propOverrides,
+    ...(propOverridesMode ? { propOverridesMode } : {}),
     buildings,
     villagers,
+    ...(completedMilestones ? { completedMilestones } : {}),
   };
 
   return {
@@ -269,6 +293,33 @@ export function validateSaveData(raw: unknown): ValidationResult {
       resources,
     },
   };
+}
+
+/**
+ * Computes diff-compressed prop overrides against a deterministic island baseline layout.
+ * Only tiles whose prop differs from the seed baseline are serialized.
+ */
+export function computeDiffPropOverrides(
+  tiles: ReadonlyArray<
+    ReadonlyArray<{ gx: number; gz: number; terrain: TerrainType; prop: ResourcePropType }>
+  >,
+  baseline: IslandGenerationResult,
+): SavedPropOverride[] {
+  const overrides: SavedPropOverride[] = [];
+  for (let gz = 0; gz < MAP_SIZE; gz++) {
+    const row = tiles[gz];
+    const baseRow = baseline.tiles[gz];
+    if (!row || !baseRow) continue;
+    for (let gx = 0; gx < MAP_SIZE; gx++) {
+      const t = row[gx];
+      const base = baseRow[gx];
+      if (!t || !base || t.terrain === "water" || t.terrain === "sand") continue;
+      if (t.prop !== base.prop) {
+        overrides.push({ gx, gz, prop: t.prop });
+      }
+    }
+  }
+  return overrides;
 }
 
 export function parseSaveJson(text: string): ValidationResult {

@@ -127,6 +127,33 @@ const UPGRADE_ANCHORS: Partial<Record<BuildingKind, UpgradeAnchorSpec>> = {
     bannerColor: 0xa8323e,
     accentColor: 0xf7c954,
   },
+  wishing_fountain: {
+    apex: [0, 1.54, 0],
+    bannerPos: [0.68, 0.14, 0.56],
+    planters: [
+      [-0.58, 0.14, 0.58],
+      [0.58, 0.14, -0.58],
+    ],
+    bannerColor: 0x3b8bb8,
+    accentColor: 0x8be2ff,
+  },
+  bandstand: {
+    apex: [0, 2.52, 0],
+    bannerPos: [-0.74, 0.34, 0.64],
+    planters: [
+      [-0.56, 0.34, 0.64],
+      [0.56, 0.34, 0.64],
+    ],
+    bannerColor: 0xc45642,
+    accentColor: 0xf7d86c,
+  },
+  lighthouse: {
+    apex: [0, 3.66, 0],
+    bannerPos: [-0.66, 0.34, 0.56],
+    planters: [[0.52, 0.34, 0.52]],
+    bannerColor: 0xc9423a,
+    accentColor: 0xfff0b8,
+  },
 };
 
 const woodPoleMat = new THREE.MeshStandardMaterial({

@@ -5,6 +5,13 @@ import {
   generateRandomSeed,
   normalizeSeed,
 } from "./islandGen.ts";
+import {
+  getNextTier,
+  VILLAGE_MILESTONES,
+  VILLAGE_TIERS,
+  type MilestoneDefinition,
+  type VillageTierDefinition,
+} from "./milestones.ts";
 import type { VillageSimulation } from "./simulation.ts";
 import {
   clearAutosave,
@@ -62,6 +69,9 @@ const BUILD_ORDER: BuildingKind[] = [
   "bridge",
   "well",
   "windmill",
+  "wishing_fountain",
+  "bandstand",
+  "lighthouse",
 ];
 
 const DECOR_ORDER: BuildingKind[] = ["wood_fence", "stone_wall", "lantern", "flower_box", "bench"];
@@ -90,6 +100,11 @@ export class CozyHud {
   private activeTool: ToolMode = { category: "select" };
   private saveModalOpen = false;
   private newIslandModalOpen = false;
+  private journalModalOpen = false;
+  private audioPopoverOpen = false;
+  private unreadMilestones = 0;
+  private milestoneToast: { title: string; subtitle: string } | null = null;
+  private milestoneToastTimeout: ReturnType<typeof setTimeout> | null = null;
   private draftIsland: IslandConfig = { ...DEFAULT_ISLAND_CONFIG };
   private importDraft = "";
   private importValidation: ValidationResult | null = null;
@@ -123,7 +138,7 @@ export class CozyHud {
   }
 
   public get isModalOpen(): boolean {
-    return this.saveModalOpen || this.newIslandModalOpen;
+    return this.saveModalOpen || this.newIslandModalOpen || this.journalModalOpen;
   }
 
   public setTool(tool: ToolMode): void {
@@ -155,16 +170,74 @@ export class CozyHud {
     this.draftIsland = { ...this.sim.getIslandConfig() };
     this.newIslandModalOpen = true;
     this.saveModalOpen = false;
+    this.journalModalOpen = false;
+    this.audioPopoverOpen = false;
+    this.modalFeedback = "";
+    this.render();
+  }
+
+  public openJournalModal(): void {
+    this.journalModalOpen = true;
+    this.saveModalOpen = false;
+    this.newIslandModalOpen = false;
+    this.audioPopoverOpen = false;
+    this.unreadMilestones = 0;
     this.modalFeedback = "";
     this.render();
   }
 
   public closeModal(): void {
-    if (!this.isModalOpen) return;
+    if (!this.isModalOpen && !this.audioPopoverOpen) return;
     this.saveModalOpen = false;
     this.newIslandModalOpen = false;
+    this.journalModalOpen = false;
+    this.audioPopoverOpen = false;
     this.modalFeedback = "";
     this.render();
+  }
+
+  public notifyMilestoneUnlocked(event: {
+    milestone: MilestoneDefinition;
+    newTier: VillageTierDefinition | null;
+  }): void {
+    if (!this.journalModalOpen) {
+      this.unreadMilestones += 1;
+    }
+    const landmarkName = event.newTier?.unlocksLandmark
+      ? BUILDING_DEFS[event.newTier.unlocksLandmark].name
+      : null;
+    this.milestoneToast = event.newTier
+      ? {
+          title: `${event.newTier.icon} ${event.newTier.name} Reached!`,
+          subtitle: landmarkName
+            ? `${event.milestone.title} · Unlocked ${landmarkName}!`
+            : event.milestone.title,
+        }
+      : {
+          title: `🏅 Milestone: ${event.milestone.title}`,
+          subtitle: event.milestone.description,
+        };
+    if (this.milestoneToastTimeout) clearTimeout(this.milestoneToastTimeout);
+    this.milestoneToastTimeout = setTimeout(() => {
+      this.milestoneToast = null;
+      this.syncMilestoneToast();
+    }, 5200);
+    this.syncMilestoneToast();
+    this.syncState();
+  }
+
+  private syncMilestoneToast(): void {
+    const el = this.root.querySelector<HTMLElement>("[data-milestone-toast]");
+    if (!el) return;
+    if (!this.milestoneToast) {
+      el.classList.remove("visible");
+      return;
+    }
+    const titleEl = el.querySelector<HTMLElement>("[data-toast-title]");
+    const subEl = el.querySelector<HTMLElement>("[data-toast-sub]");
+    if (titleEl) titleEl.textContent = this.milestoneToast.title;
+    if (subEl) subEl.textContent = this.milestoneToast.subtitle;
+    el.classList.add("visible");
   }
 
   public togglePhotoMode(force?: boolean): void {
@@ -174,6 +247,8 @@ export class CozyHud {
     if (this.photoMode) {
       this.saveModalOpen = false;
       this.newIslandModalOpen = false;
+      this.journalModalOpen = false;
+      this.audioPopoverOpen = false;
       this.sim.selectedBuildingId = null;
       this.sim.selectedVillagerId = null;
     }
@@ -605,14 +680,57 @@ export class CozyHud {
       if (muteBtn.textContent !== nextMute) muteBtn.textContent = nextMute;
       muteBtn.setAttribute("aria-label", this.audio.muted ? "Unmute audio" : "Mute audio");
     }
+    const audioMenuBtn = this.root.querySelector<HTMLElement>("[data-audio-menu]");
+    audioMenuBtn?.classList.toggle("active", this.audioPopoverOpen);
+    const audioPopover = this.root.querySelector<HTMLElement>("[data-audio-popover]");
+    if (audioPopover) {
+      audioPopover.style.display = this.audioPopoverOpen ? "" : "none";
+      const ambToggle = audioPopover.querySelector<HTMLElement>("[data-toggle-ambient]");
+      if (ambToggle) {
+        const ambOn = !this.audio.muted && this.audio.ambientEnabled;
+        ambToggle.classList.toggle("active", ambOn);
+        ambToggle.textContent = this.audio.ambientEnabled ? "🌊 Ambient: On" : "🌊 Ambient: Off";
+      }
+      const sfxToggle = audioPopover.querySelector<HTMLElement>("[data-toggle-sfx]");
+      if (sfxToggle) {
+        const sfxOn = !this.audio.muted && this.audio.sfxEnabled;
+        sfxToggle.classList.toggle("active", sfxOn);
+        sfxToggle.textContent = this.audio.sfxEnabled ? "🔔 SFX: On" : "🔔 SFX: Off";
+      }
+      const ambSlider = audioPopover.querySelector<HTMLInputElement>("[data-ambient-vol]");
+      if (ambSlider) {
+        ambSlider.value = String(Math.round(this.audio.ambientVolume * 100));
+        ambSlider.disabled = this.audio.muted || !this.audio.ambientEnabled;
+      }
+      const sfxSlider = audioPopover.querySelector<HTMLInputElement>("[data-sfx-vol]");
+      if (sfxSlider) {
+        sfxSlider.value = String(Math.round(this.audio.sfxVolume * 100));
+        sfxSlider.disabled = this.audio.muted || !this.audio.sfxEnabled;
+      }
+    }
+    const journalBadge = this.root.querySelector<HTMLElement>("[data-journal-badge]");
+    if (journalBadge) {
+      journalBadge.style.display = this.unreadMilestones > 0 ? "" : "none";
+      journalBadge.textContent = String(this.unreadMilestones);
+    }
     const undoBtn = this.root.querySelector<HTMLButtonElement>("[data-undo]");
     if (undoBtn) {
       undoBtn.disabled = !this.sim.canUndo();
     }
 
-    // Build/Decor card affordability in place
+    // Build/Decor card affordability & milestone unlock state in place
     for (const { kind, el } of this.buildCardEls) {
-      el.classList.toggle("disabled", !this.sim.canAfford(BUILDING_DEFS[kind].cost));
+      const def = BUILDING_DEFS[kind];
+      const unlocked = this.sim.isBuildingUnlocked(kind);
+      el.classList.toggle("locked", !unlocked);
+      el.classList.toggle("disabled", !unlocked || !this.sim.canAfford(def.cost));
+      const costEl = el.querySelector<HTMLElement>(".tool-cost");
+      if (costEl) {
+        const nextCost = unlocked
+          ? this.formatBuildCost(def.cost)
+          : `🔒 ${VILLAGE_TIERS[def.unlockTier ?? 1]?.name ?? "Locked"}`;
+        if (costEl.textContent !== nextCost) costEl.textContent = nextCost;
+      }
     }
 
     this.syncRoster();
@@ -697,16 +815,26 @@ export class CozyHud {
           <button class="icon-btn ${this.sim.speedMultiplier === 3 ? "active" : ""}" data-speed="3" title="Turbo speed (3)" aria-label="Turbo speed (3x)">3x</button>
           <span style="opacity:0.25">|</span>
           <button class="icon-btn" data-undo="1" title="Undo last action (Cmd/Ctrl+Z)" aria-label="Undo last action" ${this.sim.canUndo() ? "" : "disabled"}>↩️</button>
-          <button class="icon-btn" data-mute="1" title="Toggle cozy audio & ambient soundscape" aria-label="${this.audio.muted ? "Unmute audio" : "Mute audio"}">${this.audio.muted ? "🔇" : "🔊"}</button>
+          <button class="icon-btn" data-mute="1" title="Mute / unmute all audio" aria-label="${this.audio.muted ? "Unmute audio" : "Mute audio"}">${this.audio.muted ? "🔇" : "🔊"}</button>
+          <button class="icon-btn ${this.audioPopoverOpen ? "active" : ""}" data-audio-menu="1" title="Ambient & SFX audio controls" aria-label="Ambient and SFX audio controls">🎚️</button>
+          <button class="icon-btn icon-btn--badged ${this.journalModalOpen ? "active" : ""}" data-open-journal="1" title="Village Milestones & Landmarks Journal" aria-label="Open Village Milestones Journal">📖<span class="nav-badge" data-journal-badge="1" style="${this.unreadMilestones > 0 ? "" : "display:none;"}">${this.unreadMilestones}</span></button>
           <button class="icon-btn ${this.photoMode ? "active" : ""}" data-photo-mode="1" title="Photo Mode & Diorama Postcards (H)" aria-label="Toggle Photo Mode">📷</button>
           <button class="icon-btn ${this.newIslandModalOpen ? "active" : ""}" data-open-island="1" title="New Island & Map Seed Generator" aria-label="Open New Island and Map Seed generator">🗺️</button>
           <button class="icon-btn ${this.saveModalOpen ? "active" : ""}" data-open-save="1" title="Save, Load & Share JSON" aria-label="Open Save, Load, and Share menu">💾</button>
         </div>
       </div>
 
+      ${this.renderAudioPopoverHtml()}
+
+      <div class="milestone-toast ${this.milestoneToast ? "visible" : ""}" data-milestone-toast="1" role="status" aria-live="polite">
+        <div class="milestone-toast-title" data-toast-title="1">${this.milestoneToast ? this.escapeHtml(this.milestoneToast.title) : ""}</div>
+        <div class="milestone-toast-sub" data-toast-sub="1">${this.milestoneToast ? this.escapeHtml(this.milestoneToast.subtitle) : ""}</div>
+      </div>
+
       <div data-inspector-slot="1">${this.renderInspectorHtml()}</div>
       ${this.saveModalOpen ? this.renderSaveModalHtml() : ""}
       ${this.newIslandModalOpen ? this.renderNewIslandModalHtml() : ""}
+      ${this.journalModalOpen ? this.renderJournalModalHtml() : ""}
 
       <div class="hud-bottom-wrap">
         <div class="hint-bar ${this.hoverHintOverride ? "hint-bar--warn" : ""}" data-hint-bar="1">${this.hoverHintOverride ? `⚠️ ${this.escapeHtml(this.hoverHintOverride)}` : hintText}</div>
@@ -742,26 +870,148 @@ export class CozyHud {
     this.bindEvents();
   }
 
+  private formatBuildCost(cost: (typeof BUILDING_DEFS)[BuildingKind]["cost"]): string {
+    const costParts: string[] = [];
+    if (cost.wood) costParts.push(`🪵${cost.wood}`);
+    if (cost.planks) costParts.push(`🪚${cost.planks}`);
+    if (cost.stone) costParts.push(`🪨${cost.stone}`);
+    if (cost.tools) costParts.push(`⚒️${cost.tools}`);
+    return costParts.join(" ") || "Free";
+  }
+
   private renderBuildCards(list: BuildingKind[]): string {
     return list
       .map((kind) => {
         const def = BUILDING_DEFS[kind];
-        const affordable = this.sim.canAfford(def.cost);
+        const unlocked = this.sim.isBuildingUnlocked(kind);
+        const affordable = unlocked && this.sim.canAfford(def.cost);
         const isActive = this.activeTool.category === "build" && this.activeTool.building === kind;
-        const costParts: string[] = [];
-        if (def.cost.wood) costParts.push(`🪵${def.cost.wood}`);
-        if (def.cost.planks) costParts.push(`🪚${def.cost.planks}`);
-        if (def.cost.stone) costParts.push(`🪨${def.cost.stone}`);
-        if (def.cost.tools) costParts.push(`⚒️${def.cost.tools}`);
+        const costText = unlocked
+          ? this.formatBuildCost(def.cost)
+          : `🔒 ${VILLAGE_TIERS[def.unlockTier ?? 1]?.name ?? "Locked"}`;
         return `
-          <button class="tool-card ${isActive ? "active" : ""} ${affordable ? "" : "disabled"}" data-build="${kind}" title="${def.description}">
+          <button class="tool-card ${isActive ? "active" : ""} ${affordable ? "" : "disabled"} ${unlocked ? "" : "locked"}" data-build="${kind}" title="${this.escapeHtml(def.description)}">
             <span class="tool-icon">${def.icon}</span>
             <span class="tool-name">${def.name}</span>
-            <span class="tool-cost">${costParts.join(" ") || "Free"}</span>
+            <span class="tool-cost">${costText}</span>
           </button>
         `;
       })
       .join("");
+  }
+
+  private renderAudioPopoverHtml(): string {
+    const ambOn = !this.audio.muted && this.audio.ambientEnabled;
+    const sfxOn = !this.audio.muted && this.audio.sfxEnabled;
+    const ambPct = Math.round(this.audio.ambientVolume * 100);
+    const sfxPct = Math.round(this.audio.sfxVolume * 100);
+    return `
+      <div class="audio-popover" data-audio-popover="1" style="${this.audioPopoverOpen ? "" : "display:none;"}">
+        <div class="audio-popover-title">🎚️ Audio Mix</div>
+        <div class="audio-row">
+          <button class="audio-toggle-btn ${ambOn ? "active" : ""}" data-toggle-ambient="1">${this.audio.ambientEnabled ? "🌊 Ambient: On" : "🌊 Ambient: Off"}</button>
+          <input class="audio-slider" type="range" min="0" max="100" value="${ambPct}" data-ambient-vol="1" aria-label="Ambient volume" ${this.audio.muted || !this.audio.ambientEnabled ? "disabled" : ""} />
+        </div>
+        <div class="audio-row">
+          <button class="audio-toggle-btn ${sfxOn ? "active" : ""}" data-toggle-sfx="1">${this.audio.sfxEnabled ? "🔔 SFX: On" : "🔔 SFX: Off"}</button>
+          <input class="audio-slider" type="range" min="0" max="100" value="${sfxPct}" data-sfx-vol="1" aria-label="SFX volume" ${this.audio.muted || !this.audio.sfxEnabled ? "disabled" : ""} />
+        </div>
+      </div>
+    `;
+  }
+
+  private renderJournalModalHtml(): string {
+    const snap = this.sim.getProgressSnapshot();
+    const completed = this.sim.getCompletedMilestones();
+    const tier = this.sim.getVillageTier();
+    const nextTier = getNextTier(tier.tier);
+    const completedCount = completed.size;
+    const totalCount = VILLAGE_MILESTONES.length;
+
+    const tierProgressPct = nextTier
+      ? Math.min(
+          100,
+          Math.round(
+            ((completedCount - tier.minMilestones) /
+              Math.max(1, nextTier.minMilestones - tier.minMilestones)) *
+              100,
+          ),
+        )
+      : 100;
+
+    const landmarksHtml = VILLAGE_TIERS.filter((t) => t.unlocksLandmark)
+      .map((t) => {
+        const kind = t.unlocksLandmark!;
+        const def = BUILDING_DEFS[kind];
+        const unlocked = tier.tier >= t.tier;
+        return `
+          <div class="journal-landmark ${unlocked ? "unlocked" : ""}">
+            <span class="journal-landmark-icon">${def.icon}</span>
+            <div class="journal-landmark-info">
+              <div class="journal-landmark-name">${def.name}</div>
+              <div class="journal-landmark-status">${unlocked ? "✅ Unlocked in Buildings" : `🔒 ${t.name} (${t.minMilestones} milestones)`}</div>
+            </div>
+          </div>
+        `;
+      })
+      .join("");
+
+    const milestonesHtml = VILLAGE_MILESTONES.map((m) => {
+      const done = completed.has(m.id);
+      const evalRes = m.evaluate(snap);
+      const current = done ? evalRes.target : evalRes.current;
+      const pct = Math.min(100, Math.round((current / Math.max(1, evalRes.target)) * 100));
+      return `
+        <div class="milestone-row ${done ? "done" : ""}">
+          <div class="milestone-icon">${done ? "✅" : m.icon}</div>
+          <div class="milestone-body">
+            <div class="milestone-head">
+              <span class="milestone-title">${this.escapeHtml(m.title)}</span>
+              <span class="milestone-count">${current} / ${evalRes.target}</span>
+            </div>
+            <div class="milestone-desc">${this.escapeHtml(m.description)}</div>
+            <div class="milestone-bar"><div class="milestone-bar-fill" style="width:${pct}%;"></div></div>
+          </div>
+        </div>
+      `;
+    }).join("");
+
+    return `
+      <div class="modal-backdrop" data-modal-backdrop="1">
+        <div class="modal-card modal-card--journal">
+          <div class="modal-header">
+            <div class="modal-title">📖 Village Journal & Milestones</div>
+            <button class="inspector-close" data-close-journal="1" aria-label="Close journal">✕</button>
+          </div>
+
+          <div class="journal-tier-banner">
+            <div class="journal-tier-icon">${tier.icon}</div>
+            <div class="journal-tier-meta">
+              <div class="journal-tier-name">${tier.name} <span class="journal-tier-pill">Tier ${tier.tier} · ${completedCount}/${totalCount}</span></div>
+              <div class="journal-tier-sub">${this.escapeHtml(tier.subtitle)}</div>
+              <div class="milestone-bar" style="margin-top:6px;"><div class="milestone-bar-fill" style="width:${tierProgressPct}%;"></div></div>
+              <div class="journal-tier-next">
+                ${
+                  nextTier
+                    ? `Next Tier: <strong>${nextTier.icon} ${nextTier.name}</strong> (${completedCount}/${nextTier.minMilestones} milestones)`
+                    : "🎉 Highest Village Tier reached — all landmarks unlocked!"
+                }
+              </div>
+            </div>
+          </div>
+
+          <div class="modal-section">
+            <div class="modal-section-title">Unlockable Landmarks</div>
+            <div class="journal-landmarks-grid">${landmarksHtml}</div>
+          </div>
+
+          <div class="modal-section">
+            <div class="modal-section-title">Cozy Milestones</div>
+            <div class="milestone-list">${milestonesHtml}</div>
+          </div>
+        </div>
+      </div>
+    `;
   }
 
   private renderPaintCards(): string {
@@ -1221,6 +1471,12 @@ export class CozyHud {
       const building = el.dataset["build"] as BuildingKind;
       this.buildCardEls.push({ kind: building, el });
       el.addEventListener("click", () => {
+        if (!this.sim.isBuildingUnlocked(building)) {
+          const reqTier = BUILDING_DEFS[building].unlockTier ?? 1;
+          const tierName = VILLAGE_TIERS[reqTier]?.name ?? `Tier ${reqTier}`;
+          this.setHoverHint(`Unlocks at ${tierName} — open 📖 Village Journal to view milestones`);
+          return;
+        }
         this.setTool({ category: "build", building });
       });
     });
@@ -1278,6 +1534,49 @@ export class CozyHud {
       this.syncState();
     });
 
+    const audioMenuBtn = this.root.querySelector<HTMLElement>("[data-audio-menu]");
+    audioMenuBtn?.addEventListener("click", () => {
+      this.audioPopoverOpen = !this.audioPopoverOpen;
+      this.syncState();
+    });
+
+    const toggleAmbBtn = this.root.querySelector<HTMLElement>("[data-toggle-ambient]");
+    toggleAmbBtn?.addEventListener("click", () => {
+      this.audio.ambientEnabled = !this.audio.ambientEnabled;
+      if (this.audio.ambientEnabled && this.audio.muted) {
+        this.audio.muted = false;
+      }
+      this.syncState();
+    });
+
+    const toggleSfxBtn = this.root.querySelector<HTMLElement>("[data-toggle-sfx]");
+    toggleSfxBtn?.addEventListener("click", () => {
+      this.audio.sfxEnabled = !this.audio.sfxEnabled;
+      if (this.audio.sfxEnabled && this.audio.muted) {
+        this.audio.muted = false;
+      }
+      this.syncState();
+    });
+
+    const ambVolSlider = this.root.querySelector<HTMLInputElement>("[data-ambient-vol]");
+    ambVolSlider?.addEventListener("input", () => {
+      this.audio.ambientVolume = Number(ambVolSlider.value) / 100;
+    });
+
+    const sfxVolSlider = this.root.querySelector<HTMLInputElement>("[data-sfx-vol]");
+    sfxVolSlider?.addEventListener("input", () => {
+      this.audio.sfxVolume = Number(sfxVolSlider.value) / 100;
+    });
+
+    const openJournalBtn = this.root.querySelector<HTMLElement>("[data-open-journal]");
+    openJournalBtn?.addEventListener("click", () => {
+      if (this.journalModalOpen) {
+        this.closeModal();
+      } else {
+        this.openJournalModal();
+      }
+    });
+
     const photoModeBtn = this.root.querySelector<HTMLElement>("[data-photo-mode]");
     photoModeBtn?.addEventListener("click", () => {
       this.togglePhotoMode();
@@ -1297,6 +1596,8 @@ export class CozyHud {
     openSaveBtn?.addEventListener("click", () => {
       this.saveModalOpen = !this.saveModalOpen;
       this.newIslandModalOpen = false;
+      this.journalModalOpen = false;
+      this.audioPopoverOpen = false;
       this.modalFeedback = "";
       this.render();
     });
@@ -1328,6 +1629,12 @@ export class CozyHud {
       backdrop?.addEventListener("click", (ev) => {
         if (ev.target === backdrop) this.closeModal();
       });
+    }
+
+    if (this.journalModalOpen) {
+      this.root
+        .querySelector<HTMLElement>("[data-close-journal]")
+        ?.addEventListener("click", () => this.closeModal());
     }
 
     // Save/Load modal events

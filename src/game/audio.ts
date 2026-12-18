@@ -17,10 +17,14 @@ export class CozyAudio {
   private ctx: AudioContext | null = null;
   private isMuted = false;
   private isAmbientEnabled = true;
+  private isSfxEnabled = true;
+  private ambientVol = 1;
+  private sfxVol = 1;
 
-  // Continuous ambient graph nodes
+  // Continuous ambient & SFX graph nodes
   private ambientInitialized = false;
   private ambientMasterGain: GainNode | null = null;
+  private sfxMasterGain: GainNode | null = null;
   private surfGain: GainNode | null = null;
   private surfFilter: BiquadFilterNode | null = null;
   private windGain: GainNode | null = null;
@@ -39,6 +43,7 @@ export class CozyAudio {
   public set muted(value: boolean) {
     this.isMuted = value;
     this.syncAmbientMasterGain();
+    this.syncSfxMasterGain();
   }
 
   public get ambientEnabled(): boolean {
@@ -48,6 +53,33 @@ export class CozyAudio {
   public set ambientEnabled(value: boolean) {
     this.isAmbientEnabled = value;
     this.syncAmbientMasterGain();
+  }
+
+  public get sfxEnabled(): boolean {
+    return this.isSfxEnabled;
+  }
+
+  public set sfxEnabled(value: boolean) {
+    this.isSfxEnabled = value;
+    this.syncSfxMasterGain();
+  }
+
+  public get ambientVolume(): number {
+    return this.ambientVol;
+  }
+
+  public set ambientVolume(value: number) {
+    this.ambientVol = Math.max(0, Math.min(1, value));
+    this.syncAmbientMasterGain();
+  }
+
+  public get sfxVolume(): number {
+    return this.sfxVol;
+  }
+
+  public set sfxVolume(value: number) {
+    this.sfxVol = Math.max(0, Math.min(1, value));
+    this.syncSfxMasterGain();
   }
 
   /**
@@ -73,16 +105,35 @@ export class CozyAudio {
     if (this.ctx.state === "suspended") {
       void this.ctx.resume();
     }
+    if (!this.sfxMasterGain) {
+      const sfxMaster = this.ctx.createGain();
+      sfxMaster.gain.setValueAtTime(
+        this.isMuted || !this.isSfxEnabled ? 0 : this.sfxVol,
+        this.ctx.currentTime,
+      );
+      sfxMaster.connect(this.ctx.destination);
+      this.sfxMasterGain = sfxMaster;
+    }
     if (!this.ambientInitialized) {
       this.initAmbientGraph(this.ctx);
     }
     return this.ctx;
   }
 
+  private getSfxDestination(ctx: AudioContext): AudioNode {
+    return this.sfxMasterGain ?? ctx.destination;
+  }
+
   private syncAmbientMasterGain(): void {
     if (!this.ctx || !this.ambientMasterGain) return;
-    const target = this.isMuted || !this.isAmbientEnabled ? 0 : 1;
+    const target = this.isMuted || !this.isAmbientEnabled ? 0 : this.ambientVol;
     this.ambientMasterGain.gain.setTargetAtTime(target, this.ctx.currentTime, 0.25);
+  }
+
+  private syncSfxMasterGain(): void {
+    if (!this.ctx || !this.sfxMasterGain) return;
+    const target = this.isMuted || !this.isSfxEnabled ? 0 : this.sfxVol;
+    this.sfxMasterGain.gain.setTargetAtTime(target, this.ctx.currentTime, 0.04);
   }
 
   private createLoopingPinkNoiseBuffer(ctx: AudioContext, seconds = 6): AudioBuffer {
@@ -216,7 +267,7 @@ export class CozyAudio {
    * morning birdsong, evening crickets, and distant smithy anvil clinks).
    */
   public updateAmbient(dt: number, state: AmbientState): void {
-    if (this.isMuted || !this.isAmbientEnabled) return;
+    if (this.isMuted || !this.isAmbientEnabled || this.ambientVol <= 0) return;
     if (!this.ctx || this.ctx.state !== "running" || !this.ambientInitialized) return;
 
     const now = this.ctx.currentTime;
@@ -291,6 +342,7 @@ export class CozyAudio {
     const noteCount = 2 + Math.floor(Math.random() * 3); // 2 to 4 sweet notes
     const baseFreq = 1950 + Math.random() * 950;
     const motifAscending = Math.random() > 0.45;
+    let remaining = noteCount;
 
     for (let i = 0; i < noteCount; i++) {
       const start = now + i * (0.11 + Math.random() * 0.05);
@@ -311,6 +363,18 @@ export class CozyAudio {
       gain.gain.exponentialRampToValueAtTime(0.0001, start + dur);
 
       osc.connect(gain).connect(panner);
+      osc.addEventListener(
+        "ended",
+        () => {
+          osc.disconnect();
+          gain.disconnect();
+          remaining -= 1;
+          if (remaining === 0) {
+            panner.disconnect();
+          }
+        },
+        { once: true },
+      );
       osc.start(start);
       osc.stop(start + dur + 0.02);
     }
@@ -328,6 +392,7 @@ export class CozyAudio {
 
     const pulses = 3;
     const carrierFreq = 3950 + Math.random() * 350;
+    let remaining = pulses;
     for (let i = 0; i < pulses; i++) {
       const start = now + i * 0.075;
       const osc = ctx.createOscillator();
@@ -339,6 +404,18 @@ export class CozyAudio {
       gain.gain.linearRampToValueAtTime(vol, start + 0.01);
       gain.gain.exponentialRampToValueAtTime(0.0001, start + 0.055);
       osc.connect(gain).connect(panner);
+      osc.addEventListener(
+        "ended",
+        () => {
+          osc.disconnect();
+          gain.disconnect();
+          remaining -= 1;
+          if (remaining === 0) {
+            panner.disconnect();
+          }
+        },
+        { once: true },
+      );
       osc.start(start);
       osc.stop(start + 0.065);
     }
@@ -356,6 +433,7 @@ export class CozyAudio {
 
     const strikes = Math.random() > 0.35 ? 2 : 3;
     const partials = [1180, 2410, 3690];
+    let remaining = strikes * partials.length;
 
     for (let s = 0; s < strikes; s++) {
       const hitTime = now + s * (0.34 + Math.random() * 0.08);
@@ -375,6 +453,18 @@ export class CozyAudio {
         gain.gain.exponentialRampToValueAtTime(0.0001, hitTime + decay);
 
         osc.connect(gain).connect(panner);
+        osc.addEventListener(
+          "ended",
+          () => {
+            osc.disconnect();
+            gain.disconnect();
+            remaining -= 1;
+            if (remaining === 0) {
+              panner.disconnect();
+            }
+          },
+          { once: true },
+        );
         osc.start(hitTime);
         osc.stop(hitTime + decay + 0.02);
       });
@@ -382,8 +472,10 @@ export class CozyAudio {
   }
 
   public playShutter(): void {
+    if (!this.isSfxEnabled || this.sfxVol <= 0) return;
     const ctx = this.ensureContext();
     if (!ctx) return;
+    const dest = this.getSfxDestination(ctx);
     const now = ctx.currentTime;
 
     // Soft mechanical camera shutter click (short filtered noise burst + low body thump)
@@ -405,7 +497,16 @@ export class CozyAudio {
     nGain.gain.setValueAtTime(0.16, now);
     nGain.gain.exponentialRampToValueAtTime(0.001, now + 0.045);
 
-    noise.connect(filter).connect(nGain).connect(ctx.destination);
+    noise.connect(filter).connect(nGain).connect(dest);
+    noise.addEventListener(
+      "ended",
+      () => {
+        noise.disconnect();
+        filter.disconnect();
+        nGain.disconnect();
+      },
+      { once: true },
+    );
     noise.start(now);
 
     const thump = ctx.createOscillator();
@@ -415,14 +516,24 @@ export class CozyAudio {
     thump.frequency.exponentialRampToValueAtTime(75, now + 0.075);
     tGain.gain.setValueAtTime(0.09, now + 0.02);
     tGain.gain.exponentialRampToValueAtTime(0.001, now + 0.08);
-    thump.connect(tGain).connect(ctx.destination);
+    thump.connect(tGain).connect(dest);
+    thump.addEventListener(
+      "ended",
+      () => {
+        thump.disconnect();
+        tGain.disconnect();
+      },
+      { once: true },
+    );
     thump.start(now + 0.02);
     thump.stop(now + 0.085);
   }
 
   public playPlace(): void {
+    if (!this.isSfxEnabled || this.sfxVol <= 0) return;
     const ctx = this.ensureContext();
     if (!ctx) return;
+    const dest = this.getSfxDestination(ctx);
     const now = ctx.currentTime;
     const osc = ctx.createOscillator();
     const gain = ctx.createGain();
@@ -431,14 +542,24 @@ export class CozyAudio {
     osc.frequency.exponentialRampToValueAtTime(380, now + 0.09);
     gain.gain.setValueAtTime(0.14, now);
     gain.gain.exponentialRampToValueAtTime(0.001, now + 0.14);
-    osc.connect(gain).connect(ctx.destination);
+    osc.connect(gain).connect(dest);
+    osc.addEventListener(
+      "ended",
+      () => {
+        osc.disconnect();
+        gain.disconnect();
+      },
+      { once: true },
+    );
     osc.start(now);
     osc.stop(now + 0.15);
   }
 
   public playPaint(): void {
+    if (!this.isSfxEnabled || this.sfxVol <= 0) return;
     const ctx = this.ensureContext();
     if (!ctx) return;
+    const dest = this.getSfxDestination(ctx);
     const now = ctx.currentTime;
     const osc = ctx.createOscillator();
     const gain = ctx.createGain();
@@ -447,14 +568,24 @@ export class CozyAudio {
     osc.frequency.exponentialRampToValueAtTime(310, now + 0.06);
     gain.gain.setValueAtTime(0.06, now);
     gain.gain.exponentialRampToValueAtTime(0.001, now + 0.07);
-    osc.connect(gain).connect(ctx.destination);
+    osc.connect(gain).connect(dest);
+    osc.addEventListener(
+      "ended",
+      () => {
+        osc.disconnect();
+        gain.disconnect();
+      },
+      { once: true },
+    );
     osc.start(now);
     osc.stop(now + 0.08);
   }
 
   public playComplete(): void {
+    if (!this.isSfxEnabled || this.sfxVol <= 0) return;
     const ctx = this.ensureContext();
     if (!ctx) return;
+    const dest = this.getSfxDestination(ctx);
     const notes = [523.25, 659.25, 783.99]; // C5, E5, G5 warm triad
     notes.forEach((freq, idx) => {
       const now = ctx.currentTime + idx * 0.075;
@@ -464,15 +595,53 @@ export class CozyAudio {
       osc.frequency.setValueAtTime(freq, now);
       gain.gain.setValueAtTime(0.09, now);
       gain.gain.exponentialRampToValueAtTime(0.001, now + 0.34);
-      osc.connect(gain).connect(ctx.destination);
+      osc.connect(gain).connect(dest);
+      osc.addEventListener(
+        "ended",
+        () => {
+          osc.disconnect();
+          gain.disconnect();
+        },
+        { once: true },
+      );
       osc.start(now);
       osc.stop(now + 0.35);
     });
   }
 
-  public playHarvest(): void {
+  public playMilestone(): void {
+    if (!this.isSfxEnabled || this.sfxVol <= 0) return;
     const ctx = this.ensureContext();
     if (!ctx) return;
+    const dest = this.getSfxDestination(ctx);
+    const notes = [523.25, 659.25, 783.99, 1046.5]; // C5, E5, G5, C6 cozy chime
+    notes.forEach((freq, idx) => {
+      const now = ctx.currentTime + idx * 0.085;
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = idx === notes.length - 1 ? "triangle" : "sine";
+      osc.frequency.setValueAtTime(freq, now);
+      gain.gain.setValueAtTime(0.085, now);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.45);
+      osc.connect(gain).connect(dest);
+      osc.addEventListener(
+        "ended",
+        () => {
+          osc.disconnect();
+          gain.disconnect();
+        },
+        { once: true },
+      );
+      osc.start(now);
+      osc.stop(now + 0.46);
+    });
+  }
+
+  public playHarvest(): void {
+    if (!this.isSfxEnabled || this.sfxVol <= 0) return;
+    const ctx = this.ensureContext();
+    if (!ctx) return;
+    const dest = this.getSfxDestination(ctx);
     const now = ctx.currentTime;
     const osc = ctx.createOscillator();
     const gain = ctx.createGain();
@@ -481,14 +650,24 @@ export class CozyAudio {
     osc.frequency.exponentialRampToValueAtTime(760, now + 0.08);
     gain.gain.setValueAtTime(0.045, now);
     gain.gain.exponentialRampToValueAtTime(0.001, now + 0.12);
-    osc.connect(gain).connect(ctx.destination);
+    osc.connect(gain).connect(dest);
+    osc.addEventListener(
+      "ended",
+      () => {
+        osc.disconnect();
+        gain.disconnect();
+      },
+      { once: true },
+    );
     osc.start(now);
     osc.stop(now + 0.13);
   }
 
   public playDemolish(): void {
+    if (!this.isSfxEnabled || this.sfxVol <= 0) return;
     const ctx = this.ensureContext();
     if (!ctx) return;
+    const dest = this.getSfxDestination(ctx);
     const now = ctx.currentTime;
     const osc = ctx.createOscillator();
     const gain = ctx.createGain();
@@ -497,7 +676,15 @@ export class CozyAudio {
     osc.frequency.exponentialRampToValueAtTime(85, now + 0.12);
     gain.gain.setValueAtTime(0.06, now);
     gain.gain.exponentialRampToValueAtTime(0.001, now + 0.14);
-    osc.connect(gain).connect(ctx.destination);
+    osc.connect(gain).connect(dest);
+    osc.addEventListener(
+      "ended",
+      () => {
+        osc.disconnect();
+        gain.disconnect();
+      },
+      { once: true },
+    );
     osc.start(now);
     osc.stop(now + 0.15);
   }

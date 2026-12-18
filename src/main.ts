@@ -8,6 +8,7 @@ import { VillageSimulation } from "./game/simulation.ts";
 import { decodeSeedHash, decodeShareHash, loadAutosave, saveAutosave } from "./game/storage.ts";
 import { TILE_SIZE, type BuildingKind, type ToolMode } from "./game/types.ts";
 import { CozyHud } from "./game/ui.ts";
+import { WildlifeSystem } from "./game/wildlife.ts";
 import { IslandWorld } from "./game/world.ts";
 
 async function bootstrap(): Promise<void> {
@@ -40,6 +41,7 @@ async function bootstrap(): Promise<void> {
   const audio = new CozyAudio();
   const world = new IslandWorld(ctx.scene, assets, ctx.supportsTSL);
   const clouds = new CloudSystem(ctx.scene);
+  const wildlife = new WildlifeSystem(ctx.scene, world);
   const sim = new VillageSimulation(ctx.scene, world, assets, audio, floatingLayer);
 
   let activeTool: ToolMode = { category: "select" };
@@ -224,6 +226,15 @@ async function bootstrap(): Promise<void> {
   sim.onAtmosphereChanged = (tod, season) => {
     ctx.setAtmosphere(tod, season);
     clouds.setAtmosphere(tod, season);
+    wildlife.setAtmosphere(tod, season);
+  };
+
+  sim.onIslandChanged = () => {
+    wildlife.refreshForWorld(world);
+  };
+
+  sim.onMilestoneUnlocked = (event) => {
+    hud.notifyMilestoneUnlocked(event);
   };
 
   sim.onStateChanged = () => {
@@ -248,8 +259,21 @@ async function bootstrap(): Promise<void> {
   }
   ctx.setAtmosphere(sim.timeOfDay, sim.season, true);
   clouds.setAtmosphere(sim.timeOfDay, sim.season, true);
+  wildlife.setAtmosphere(sim.timeOfDay, sim.season);
+  wildlife.refreshForWorld(world);
   focusTownCenter(true);
   hud.render();
+
+  // Persist latest village state when player hides tab or closes/refreshes the page
+  const flushAutosave = () => {
+    saveAutosave(sim.exportSaveData());
+  };
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "hidden") {
+      flushAutosave();
+    }
+  });
+  window.addEventListener("beforeunload", flushAutosave);
 
   setLoadingProgress(100, "Welcome to Meadowbrook!");
   if (loadingOverlay) {
@@ -650,6 +674,7 @@ async function bootstrap(): Promise<void> {
     ctx.updateAtmosphere(dt, elapsed);
     world.updateVisuals(elapsed);
     clouds.update(dt, elapsed, ctx.camera);
+    wildlife.update(dt, elapsed);
     sim.update(dt, elapsed, ctx.camera);
     updateSelectionVisuals(elapsed);
 
