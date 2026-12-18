@@ -397,13 +397,9 @@ async function bootstrap(): Promise<void> {
     });
 
     uiRefreshTimer += dt;
-    if (uiRefreshTimer >= 1.2) {
+    if (uiRefreshTimer >= 1.0) {
       uiRefreshTimer = 0;
-      if (
-        !hud.isModalOpen &&
-        !hud.photoMode &&
-        (sim.selectedBuildingId || sim.selectedVillagerId || sim.villagers.length > 0)
-      ) {
+      if (!hud.isModalOpen && !hud.photoMode) {
         hud.refreshDynamicText();
       }
     }
