@@ -100,6 +100,10 @@ export class CozyHud {
   public postcardFrame = true;
   private photoToast = "";
   private photoToastTimeout: ReturnType<typeof setTimeout> | null = null;
+  private mainHudMounted = false;
+  private renderedInspectorKey = "";
+  private rosterRows = new Map<string, HTMLElement>();
+  private buildCardEls: Array<{ kind: BuildingKind; el: HTMLButtonElement }> = [];
 
   constructor(
     root: HTMLElement,
@@ -123,7 +127,11 @@ export class CozyHud {
   public setTool(tool: ToolMode): void {
     this.activeTool = tool;
     this.callbacks.onToolChange(tool);
-    this.render();
+    if (this.mainHudMounted && !this.photoMode && !this.isModalOpen) {
+      this.syncToolSelection();
+    } else {
+      this.render();
+    }
   }
 
   public openNewIslandModal(): void {
@@ -200,122 +208,41 @@ export class CozyHud {
     return `<span class="${cls}" data-flow="${resource}">${text}</span>`;
   }
 
-  /**
-   * Updates villager roster, resource flow trends, festival countdown, and inspector status text in place
-   * without replacing interactive DOM nodes.
-   */
-  public refreshDynamicText(): void {
-    const flows = this.sim.getResourceFlowRates();
-    for (const key of ["wood", "planks", "stone", "food", "bread", "tools"] as const) {
-      const rate = Math.round(flows[key]);
-      const badgeEl = this.root.querySelector<HTMLElement>(`[data-flow="${key}"]`);
-      if (badgeEl) {
-        const nextText = rate === 0 ? "" : this.formatFlowRate(rate);
-        if (badgeEl.textContent !== nextText) {
-          badgeEl.textContent = nextText;
-        }
-        badgeEl.classList.toggle("res-trend--pos", rate > 0);
-        badgeEl.classList.toggle("res-trend--neg", rate < 0);
-        badgeEl.classList.toggle("res-trend--flat", rate === 0);
-      }
-      const itemEl = this.root.querySelector<HTMLElement>(`[data-res-item="${key}"]`);
-      if (itemEl) {
-        const baseTitle = itemEl.dataset["baseTitle"] ?? "";
-        const nextTitle = `${baseTitle} · 60s net flow: ${this.formatFlowRate(rate)}`;
-        if (itemEl.title !== nextTitle) {
-          itemEl.title = nextTitle;
-        }
-      }
-    }
-
-    const festTimerEl = this.root.querySelector<HTMLElement>("[data-festival-timer]");
-    if (festTimerEl && this.sim.isFestivalActive()) {
-      const secs = Math.ceil(this.sim.festivalTimer);
-      const nextLabel = `🎉 Festival ${secs}s`;
-      if (festTimerEl.textContent !== nextLabel) {
-        festTimerEl.textContent = nextLabel;
-      }
-    }
-
-    const festBtnEl = this.root.querySelector<HTMLElement>("[data-festival-btn]");
-    if (festBtnEl && this.sim.isFestivalActive()) {
-      const secs = Math.ceil(this.sim.festivalTimer);
-      const nextLabel = `🎉 Festival Active (${secs}s)`;
-      if (festBtnEl.textContent !== nextLabel) {
-        festBtnEl.textContent = nextLabel;
-      }
-    }
-
-    for (const v of this.sim.villagers) {
-      const statusEl = this.root.querySelector<HTMLElement>(
-        `[data-villager="${v.id}"] .roster-status`,
-      );
-      if (statusEl && statusEl.textContent !== v.statusText) {
-        statusEl.textContent = v.statusText;
-      }
-    }
-
-    const inspEl = this.root.querySelector<HTMLElement>("[data-inspector-status]");
-    if (!inspEl) return;
-
-    if (this.sim.selectedBuildingId) {
-      const b = this.sim.buildings.find((x) => x.id === this.sim.selectedBuildingId);
-      if (!b) return;
-      const def = BUILDING_DEFS[b.kind];
-      const worker = b.workerId ? this.sim.villagers.find((v) => v.id === b.workerId) : null;
-      const statusLine = !b.constructed
-        ? `Under construction (${Math.floor(b.buildProgress * 100)}%)`
-        : worker
-          ? `Worker: ${JOB_META[worker.job].icon} ${worker.name} — ${worker.statusText}`
-          : def.job
-            ? `Needs a Cottage or Tavern for housing (+2 pop)`
-            : def.decor || def.walkable
-              ? `+${def.coziness} Coziness`
-              : `Level ${b.level} · +${def.coziness * b.level} Coziness`;
-      if (inspEl.textContent !== statusLine) {
-        inspEl.textContent = statusLine;
-      }
-    } else if (this.sim.selectedVillagerId) {
-      const v = this.sim.villagers.find((x) => x.id === this.sim.selectedVillagerId);
-      if (v && inspEl.textContent !== v.statusText) {
-        inspEl.textContent = v.statusText;
-      }
-    }
+  private getHintText(): string {
+    return this.activeTool.category === "build"
+      ? `Click to place ${BUILDING_DEFS[this.activeTool.building].name} • R to rotate • Esc to cancel`
+      : this.activeTool.category === "paint"
+        ? `Click & drag to paint ${this.activeTool.paint} • Esc to stop`
+        : this.activeTool.category === "demolish"
+          ? `Click tiles or buildings to clear • Esc to stop`
+          : `WASD pan • Right-drag or Q/E orbit • Scroll zoom • H Photo Mode • T Turntable`;
   }
 
-  public render(): void {
-    if (this.photoMode) {
-      this.renderPhotoModeHud();
-      this.bindPhotoModeEvents();
-      return;
-    }
-
-    const r = this.sim.resources;
-    const flows = this.sim.getResourceFlowRates();
-    const pop = this.sim.villagers.length;
-    const maxPop = this.sim.getMaxPopulation();
-    const overHousing = this.sim.isOverHousingCapacity();
-    const coziness = this.sim.getCoziness();
+  private getResourceBaseTitles(): Record<
+    "wood" | "planks" | "stone" | "food" | "bread" | "tools",
+    string
+  > {
     const speedBonusPct = Math.round((this.sim.getToolSpeedBonus() - 1) * 100);
     const breadBonusPct = Math.round((this.sim.getBreadSpeedBonus() - 1) * 100);
     const wellFed = this.sim.getWellFedStatus();
+    return {
+      wood: "Wood (from Lumberjacks)",
+      planks: "Planks (from Sawmill — requires 2 Wood)",
+      stone: "Stone (from Quarry & Smith mining)",
+      food: "Food (Wheat & Fish — baked into Bread or eaten for cozy meals)",
+      bread: wellFed.active
+        ? wellFed.source === "bread"
+          ? `Bread (+${breadBonusPct}% stock speed · Well-Fed on Bread: +12% speed & +6 ✨)`
+          : `Bread (+${breadBonusPct}% stock speed · Well-Fed on Food: +5% speed & +2 ✨)`
+        : `Bread (from Bakery — +${breadBonusPct}% speed & Coziness, keeps villagers Well-Fed)`,
+      tools: `Tools (forged at Smithy from 2 Stone + 1 Wood — +${speedBonusPct}% work speed)`,
+    };
+  }
+
+  private getCozinessTooltip(): string {
+    const seasonMeta = SEASON_META[this.sim.season];
+    const wellFed = this.sim.getWellFedStatus();
     const festivalActive = this.sim.isFestivalActive();
-    const tod = this.sim.timeOfDay;
-    const season = this.sim.season;
-    const seasonMeta = SEASON_META[season];
-    const cfg = this.sim.getIslandConfig();
-
-    const woodTitle = "Wood (from Lumberjacks)";
-    const planksTitle = "Planks (from Sawmill — requires 2 Wood)";
-    const stoneTitle = "Stone (from Quarry & Smith mining)";
-    const foodTitle = `Food (Wheat & Fish — baked into Bread or eaten for cozy meals)`;
-    const breadTitle = wellFed.active
-      ? wellFed.source === "bread"
-        ? `Bread (+${breadBonusPct}% stock speed · Well-Fed on Bread: +12% speed & +6 ✨)`
-        : `Bread (+${breadBonusPct}% stock speed · Well-Fed on Food: +5% speed & +2 ✨)`
-      : `Bread (from Bakery — +${breadBonusPct}% speed & Coziness, keeps villagers Well-Fed)`;
-    const toolsTitle = `Tools (forged at Smithy from 2 Stone + 1 Wood — +${speedBonusPct}% work speed)`;
-
     const cozinessParts: string[] = [];
     if (seasonMeta.hearthCozinessBonus > 0) {
       cozinessParts.push(`+${seasonMeta.hearthCozinessBonus} winter hearth per Tavern/Bakery`);
@@ -328,19 +255,374 @@ export class CozyHud {
     if (festivalActive) {
       cozinessParts.push("+20 Village Festival");
     }
-    const cozinessTooltip =
-      cozinessParts.length > 0
-        ? `Village Coziness (${cozinessParts.join(" · ")})`
-        : "Village Coziness";
+    return cozinessParts.length > 0
+      ? `Village Coziness (${cozinessParts.join(" · ")})`
+      : "Village Coziness";
+  }
 
-    const hintText =
-      this.activeTool.category === "build"
-        ? `Click to place ${BUILDING_DEFS[this.activeTool.building].name} • R to rotate • Esc to cancel`
-        : this.activeTool.category === "paint"
-          ? `Click & drag to paint ${this.activeTool.paint} • Esc to stop`
-          : this.activeTool.category === "demolish"
-            ? `Click tiles or buildings to clear • Esc to stop`
-            : `WASD pan • Right-drag or Q/E orbit • Scroll zoom • H Photo Mode • T Turntable`;
+  private computeInspectorKey(): string {
+    if (this.sim.selectedBuildingId) {
+      const b = this.sim.getBuildingById(this.sim.selectedBuildingId);
+      if (!b) return "none";
+      return `b:${b.id}:${b.constructed ? 1 : 0}:${b.level}`;
+    }
+    if (this.sim.selectedVillagerId) {
+      const v = this.sim.getVillagerById(this.sim.selectedVillagerId);
+      if (!v) return "none";
+      return `v:${v.id}`;
+    }
+    return "none";
+  }
+
+  private syncToolSelection(): void {
+    const hintEl = this.root.querySelector<HTMLElement>("[data-hint-bar]");
+    if (hintEl) {
+      const nextHint = this.getHintText();
+      if (hintEl.textContent !== nextHint) hintEl.textContent = nextHint;
+    }
+
+    for (const { kind, el } of this.buildCardEls) {
+      const isActive = this.activeTool.category === "build" && this.activeTool.building === kind;
+      el.classList.toggle("active", isActive);
+    }
+
+    this.root.querySelectorAll<HTMLElement>("[data-paint]").forEach((el) => {
+      const isActive =
+        this.activeTool.category === "paint" && this.activeTool.paint === el.dataset["paint"];
+      el.classList.toggle("active", isActive);
+    });
+
+    const selectBtn = this.root.querySelector<HTMLElement>("[data-select]");
+    selectBtn?.classList.toggle("active", this.activeTool.category === "select");
+
+    const demolishBtn = this.root.querySelector<HTMLElement>("[data-demolish]");
+    demolishBtn?.classList.toggle("active", this.activeTool.category === "demolish");
+  }
+
+  private createRosterRow(v: (typeof this.sim.villagers)[number]): HTMLElement {
+    const meta = JOB_META[v.job];
+    const trait = TRAIT_META[v.trait];
+    const unhoused = this.sim.isVillagerUnhoused(v.id);
+
+    const row = document.createElement("div");
+    row.className = "roster-item";
+    row.dataset["villager"] = v.id;
+    row.title = `${trait.icon} ${trait.label}: ${trait.description}${unhoused ? " · Needs housing (-20% speed)" : ""}`;
+
+    const head = document.createElement("div");
+    const strong = document.createElement("strong");
+    strong.textContent = `${meta.icon} ${v.name}`;
+    head.appendChild(strong);
+    head.appendChild(document.createTextNode(` · ${meta.label} `));
+
+    const traitSpan = document.createElement("span");
+    traitSpan.className = "roster-trait";
+    traitSpan.textContent = trait.icon;
+    head.appendChild(traitSpan);
+
+    const warnSpan = document.createElement("span");
+    warnSpan.className = "roster-warn";
+    warnSpan.dataset["rosterWarn"] = "1";
+    warnSpan.title = "Needs housing (-20% speed)";
+    warnSpan.textContent = " 🏡?";
+    if (!unhoused) warnSpan.style.display = "none";
+    head.appendChild(warnSpan);
+
+    const statusDiv = document.createElement("div");
+    statusDiv.className = "roster-status";
+    statusDiv.textContent = v.statusText;
+
+    row.appendChild(head);
+    row.appendChild(statusDiv);
+    return row;
+  }
+
+  private syncRoster(): void {
+    const strip = this.root.querySelector<HTMLElement>("[data-roster-strip]");
+    if (!strip) return;
+
+    const villagers = this.sim.villagers;
+    strip.style.display = villagers.length > 0 ? "" : "none";
+
+    const titleEl = strip.querySelector<HTMLElement>("[data-roster-title]");
+    const nextTitleText = `Villagers (${villagers.length})`;
+    if (titleEl && titleEl.textContent !== nextTitleText) {
+      titleEl.textContent = nextTitleText;
+    }
+
+    const activeIds = new Set<string>();
+    for (const v of villagers) {
+      activeIds.add(v.id);
+    }
+
+    for (const [id, row] of this.rosterRows.entries()) {
+      if (!activeIds.has(id)) {
+        row.remove();
+        this.rosterRows.delete(id);
+      }
+    }
+
+    for (const v of villagers) {
+      let row = this.rosterRows.get(v.id);
+      if (!row) {
+        row = this.createRosterRow(v);
+        strip.appendChild(row);
+        this.rosterRows.set(v.id, row);
+      } else {
+        const trait = TRAIT_META[v.trait];
+        const unhoused = this.sim.isVillagerUnhoused(v.id);
+        const nextRowTitle = `${trait.icon} ${trait.label}: ${trait.description}${unhoused ? " · Needs housing (-20% speed)" : ""}`;
+        if (row.title !== nextRowTitle) {
+          row.title = nextRowTitle;
+        }
+        const warnEl = row.querySelector<HTMLElement>("[data-roster-warn]");
+        if (warnEl) {
+          warnEl.style.display = unhoused ? "" : "none";
+        }
+        const statusEl = row.querySelector<HTMLElement>(".roster-status");
+        if (statusEl && statusEl.textContent !== v.statusText) {
+          statusEl.textContent = v.statusText;
+        }
+      }
+    }
+  }
+
+  public syncInspector(): void {
+    if (!this.mainHudMounted || this.photoMode) return;
+    const slot = this.root.querySelector<HTMLElement>("[data-inspector-slot]");
+    if (!slot) return;
+
+    const nextKey = this.computeInspectorKey();
+    if (nextKey !== this.renderedInspectorKey) {
+      slot.innerHTML = this.renderInspectorHtml();
+      this.renderedInspectorKey = nextKey;
+      this.bindInspectorEvents(slot);
+      return;
+    }
+
+    if (nextKey === "none") return;
+
+    const inspEl = slot.querySelector<HTMLElement>("[data-inspector-status]");
+    if (this.sim.selectedBuildingId) {
+      const b = this.sim.getBuildingById(this.sim.selectedBuildingId);
+      if (!b) return;
+      const def = BUILDING_DEFS[b.kind];
+      const worker = b.workerId ? this.sim.getVillagerById(b.workerId) : null;
+      const statusLine = !b.constructed
+        ? `Under construction (${Math.floor(b.buildProgress * 100)}%)`
+        : worker
+          ? `Worker: ${JOB_META[worker.job].icon} ${worker.name} — ${worker.statusText}`
+          : def.job
+            ? `Needs a Cottage or Tavern for housing (+2 pop)`
+            : def.decor || def.walkable
+              ? `+${def.coziness} Coziness`
+              : `Level ${b.level} · +${def.coziness * b.level} Coziness`;
+      if (inspEl && inspEl.textContent !== statusLine) {
+        inspEl.textContent = statusLine;
+      }
+
+      const upgradeBtn = slot.querySelector<HTMLButtonElement>("[data-upgrade]");
+      if (upgradeBtn) {
+        const isUpgradable = !def.decor && !def.walkable;
+        const canUpgrade =
+          isUpgradable &&
+          b.constructed &&
+          b.level < 3 &&
+          this.sim.canAfford(this.sim.getUpgradeCost(b));
+        upgradeBtn.disabled = !canUpgrade;
+      }
+
+      const festBtn = slot.querySelector<HTMLButtonElement>("[data-festival-btn]");
+      if (festBtn) {
+        const festivalActive = this.sim.isFestivalActive();
+        festBtn.disabled = !this.sim.canHostFestival();
+        let nextLabel: string;
+        if (festivalActive) {
+          nextLabel = `🎉 Festival Active (${Math.ceil(this.sim.festivalTimer)}s)`;
+        } else {
+          const festCost = this.sim.getFestivalCost();
+          const festParts: string[] = [];
+          if (festCost.bread) festParts.push(`🥐${festCost.bread}`);
+          if (festCost.planks) festParts.push(`🪚${festCost.planks}`);
+          if (festCost.wood) festParts.push(`🪵${festCost.wood}`);
+          if (festCost.tools) festParts.push(`⚒️${festCost.tools}`);
+          nextLabel = `🎉 Host Village Festival (${festParts.join(" ")})`;
+        }
+        if (festBtn.textContent !== nextLabel) {
+          festBtn.textContent = nextLabel;
+        }
+      }
+    } else if (this.sim.selectedVillagerId) {
+      const v = this.sim.getVillagerById(this.sim.selectedVillagerId);
+      if (!v) return;
+      if (inspEl && inspEl.textContent !== v.statusText) {
+        inspEl.textContent = v.statusText;
+      }
+      const warnEl = slot.querySelector<HTMLElement>("[data-housing-warn]");
+      if (warnEl) {
+        warnEl.style.display = this.sim.isVillagerUnhoused(v.id) ? "" : "none";
+      }
+    }
+  }
+
+  /**
+   * Lightweight incremental DOM sync for frequent simulation updates (resource deposits,
+   * upkeep, season changes, villager status, affordability, inspector & roster).
+   */
+  public syncState(): void {
+    if (this.photoMode || this.isModalOpen) return;
+    if (!this.mainHudMounted) {
+      this.render();
+      return;
+    }
+
+    const r = this.sim.resources;
+    const flows = this.sim.getResourceFlowRates();
+    const baseTitles = this.getResourceBaseTitles();
+    const cfg = this.sim.getIslandConfig();
+
+    const seedPill = this.root.querySelector<HTMLElement>("[data-seed-pill]");
+    if (seedPill) {
+      const nextSeedText = `${ARCHETYPE_META[cfg.archetype].icon} ${cfg.seed}`;
+      if (seedPill.textContent !== nextSeedText) seedPill.textContent = nextSeedText;
+      const nextSeedTitle = `${ARCHETYPE_META[cfg.archetype].label} · ${BIOME_META[cfg.biome].label} (Click to generate new island)`;
+      if (seedPill.title !== nextSeedTitle) seedPill.title = nextSeedTitle;
+    }
+
+    for (const key of ["wood", "planks", "stone", "food", "bread", "tools"] as const) {
+      const valEl = this.root.querySelector<HTMLElement>(`[data-res-value="${key}"]`);
+      const nextVal = String(r[key]);
+      if (valEl && valEl.textContent !== nextVal) {
+        valEl.textContent = nextVal;
+      }
+
+      const rate = Math.round(flows[key]);
+      const badgeEl = this.root.querySelector<HTMLElement>(`[data-flow="${key}"]`);
+      if (badgeEl) {
+        const nextText = rate === 0 ? "" : this.formatFlowRate(rate);
+        if (badgeEl.textContent !== nextText) {
+          badgeEl.textContent = nextText;
+        }
+        badgeEl.classList.toggle("res-trend--pos", rate > 0);
+        badgeEl.classList.toggle("res-trend--neg", rate < 0);
+        badgeEl.classList.toggle("res-trend--flat", rate === 0);
+      }
+
+      const itemEl = this.root.querySelector<HTMLElement>(`[data-res-item="${key}"]`);
+      if (itemEl) {
+        const nextTitle = `${baseTitles[key]} · 60s net flow: ${this.formatFlowRate(rate)}`;
+        if (itemEl.title !== nextTitle) {
+          itemEl.title = nextTitle;
+        }
+      }
+    }
+
+    const pop = this.sim.villagers.length;
+    const maxPop = this.sim.getMaxPopulation();
+    const overHousing = this.sim.isOverHousingCapacity();
+    const popEl = this.root.querySelector<HTMLElement>("[data-pop-item]");
+    if (popEl) {
+      const nextPopText = `👥 ${pop}/${maxPop}${overHousing ? " 🏡?" : ""}`;
+      if (popEl.textContent !== nextPopText) popEl.textContent = nextPopText;
+      popEl.classList.toggle("res-item--warn", overHousing);
+      const nextPopTitle = overHousing
+        ? "Over housing capacity! Build a Cottage or Tavern — unhoused villagers work 20% slower"
+        : "Villagers / Housing capacity";
+      if (popEl.title !== nextPopTitle) popEl.title = nextPopTitle;
+    }
+
+    const cozinessEl = this.root.querySelector<HTMLElement>("[data-coziness-item]");
+    if (cozinessEl) {
+      const nextCozy = `✨ ${this.sim.getCoziness()}`;
+      if (cozinessEl.textContent !== nextCozy) cozinessEl.textContent = nextCozy;
+      const nextCozyTitle = this.getCozinessTooltip();
+      if (cozinessEl.title !== nextCozyTitle) cozinessEl.title = nextCozyTitle;
+    }
+
+    const festivalActive = this.sim.isFestivalActive();
+    const festTimerEl = this.root.querySelector<HTMLElement>("[data-festival-timer]");
+    if (festTimerEl) {
+      festTimerEl.style.display = festivalActive ? "" : "none";
+      if (festivalActive) {
+        const nextLabel = `🎉 Festival ${Math.ceil(this.sim.festivalTimer)}s`;
+        if (festTimerEl.textContent !== nextLabel) {
+          festTimerEl.textContent = nextLabel;
+        }
+      }
+    }
+
+    const season = this.sim.season;
+    const seasonMeta = SEASON_META[season];
+    const seasonEl = this.root.querySelector<HTMLElement>("[data-season-item]");
+    if (seasonEl && seasonEl.dataset["seasonKey"] !== season) {
+      seasonEl.dataset["seasonKey"] = season;
+      seasonEl.title = `${seasonMeta.label}: ${seasonMeta.effectDetail}`;
+      const iconEl = seasonEl.querySelector<HTMLElement>("[data-season-icon]");
+      const labelEl = seasonEl.querySelector<HTMLElement>("[data-season-label]");
+      if (iconEl) iconEl.textContent = seasonMeta.icon;
+      if (labelEl) labelEl.textContent = seasonMeta.effectShort;
+    }
+
+    // Top bar control active states
+    this.root.querySelectorAll<HTMLElement>("[data-tod]").forEach((el) => {
+      el.classList.toggle("active", el.dataset["tod"] === this.sim.timeOfDay);
+    });
+    this.root.querySelectorAll<HTMLElement>("[data-season]").forEach((el) => {
+      el.classList.toggle("active", el.dataset["season"] === season);
+    });
+    const autoSeasonBtn = this.root.querySelector<HTMLElement>("[data-autoseason]");
+    autoSeasonBtn?.classList.toggle("active", this.sim.autoSeason);
+    this.root.querySelectorAll<HTMLElement>("[data-speed]").forEach((el) => {
+      el.classList.toggle("active", Number(el.dataset["speed"]) === this.sim.speedMultiplier);
+    });
+    const muteBtn = this.root.querySelector<HTMLElement>("[data-mute]");
+    if (muteBtn) {
+      const nextMute = this.audio.muted ? "🔇" : "🔊";
+      if (muteBtn.textContent !== nextMute) muteBtn.textContent = nextMute;
+    }
+
+    // Build/Decor card affordability in place
+    for (const { kind, el } of this.buildCardEls) {
+      el.classList.toggle("disabled", !this.sim.canAfford(BUILDING_DEFS[kind].cost));
+    }
+
+    this.syncRoster();
+    this.syncInspector();
+  }
+
+  /**
+   * Periodic refresh hook called from the main loop (delegates to incremental syncState).
+   */
+  public refreshDynamicText(): void {
+    this.syncState();
+  }
+
+  public render(): void {
+    if (this.photoMode) {
+      this.mainHudMounted = false;
+      this.rosterRows.clear();
+      this.buildCardEls = [];
+      this.renderedInspectorKey = "";
+      this.renderPhotoModeHud();
+      this.bindPhotoModeEvents();
+      return;
+    }
+
+    const r = this.sim.resources;
+    const flows = this.sim.getResourceFlowRates();
+    const pop = this.sim.villagers.length;
+    const maxPop = this.sim.getMaxPopulation();
+    const overHousing = this.sim.isOverHousingCapacity();
+    const coziness = this.sim.getCoziness();
+    const festivalActive = this.sim.isFestivalActive();
+    const tod = this.sim.timeOfDay;
+    const season = this.sim.season;
+    const seasonMeta = SEASON_META[season];
+    const cfg = this.sim.getIslandConfig();
+
+    const baseTitles = this.getResourceBaseTitles();
+    const cozinessTooltip = this.getCozinessTooltip();
+    const hintText = this.getHintText();
 
     this.root.innerHTML = `
       <div class="hud-top">
@@ -348,27 +630,25 @@ export class CozyHud {
           <div class="glass-bar">
             <div class="title-pill">
               <span>🏡 Meadowbrook</span>
-              <button class="seed-pill" data-open-island="1" title="${ARCHETYPE_META[cfg.archetype].label} · ${BIOME_META[cfg.biome].label} (Click to generate new island)">${ARCHETYPE_META[cfg.archetype].icon} ${this.escapeHtml(cfg.seed)}</button>
+              <button class="seed-pill" data-open-island="1" data-seed-pill="1" title="${ARCHETYPE_META[cfg.archetype].label} · ${BIOME_META[cfg.biome].label} (Click to generate new island)">${ARCHETYPE_META[cfg.archetype].icon} ${this.escapeHtml(cfg.seed)}</button>
               <span class="backend-badge">${this.backend}</span>
             </div>
             <div class="resource-group">
-              <div class="res-item" data-res-item="wood" data-base-title="${this.escapeHtml(woodTitle)}" title="${this.escapeHtml(woodTitle)} · 60s net flow: ${this.formatFlowRate(flows.wood)}">🪵 ${r.wood}${this.renderTrendBadgeHtml("wood", flows.wood)} <span class="res-label">Wood</span></div>
-              <div class="res-item" data-res-item="planks" data-base-title="${this.escapeHtml(planksTitle)}" title="${this.escapeHtml(planksTitle)} · 60s net flow: ${this.formatFlowRate(flows.planks)}">🪚 ${r.planks}${this.renderTrendBadgeHtml("planks", flows.planks)} <span class="res-label">Planks</span></div>
-              <div class="res-item" data-res-item="stone" data-base-title="${this.escapeHtml(stoneTitle)}" title="${this.escapeHtml(stoneTitle)} · 60s net flow: ${this.formatFlowRate(flows.stone)}">🪨 ${r.stone}${this.renderTrendBadgeHtml("stone", flows.stone)} <span class="res-label">Stone</span></div>
-              <div class="res-item" data-res-item="food" data-base-title="${this.escapeHtml(foodTitle)}" title="${this.escapeHtml(foodTitle)} · 60s net flow: ${this.formatFlowRate(flows.food)}">🌾 ${r.food}${this.renderTrendBadgeHtml("food", flows.food)} <span class="res-label">Food</span></div>
-              <div class="res-item" data-res-item="bread" data-base-title="${this.escapeHtml(breadTitle)}" title="${this.escapeHtml(breadTitle)} · 60s net flow: ${this.formatFlowRate(flows.bread)}">🥐 ${r.bread}${this.renderTrendBadgeHtml("bread", flows.bread)} <span class="res-label">Bread</span></div>
-              <div class="res-item" data-res-item="tools" data-base-title="${this.escapeHtml(toolsTitle)}" title="${this.escapeHtml(toolsTitle)} · 60s net flow: ${this.formatFlowRate(flows.tools)}">⚒️ ${r.tools}${this.renderTrendBadgeHtml("tools", flows.tools)} <span class="res-label">Tools</span></div>
-              <div class="res-item ${overHousing ? "res-item--warn" : ""}" title="${overHousing ? "Over housing capacity! Build a Cottage or Tavern — unhoused villagers work 20% slower" : "Villagers / Housing capacity"}">👥 ${pop}/${maxPop}${overHousing ? " 🏡?" : ""}</div>
-              <div class="res-item" title="${this.escapeHtml(cozinessTooltip)}">✨ ${coziness}</div>
-              ${
-                festivalActive
-                  ? `<div class="res-item res-item--festival" data-festival-timer="1" title="Village Festival active! +20 Coziness and +25% villager speed">🎉 Festival ${Math.ceil(this.sim.festivalTimer)}s</div>`
-                  : ""
-              }
-              <div class="res-item res-item--season" title="${seasonMeta.label}: ${seasonMeta.effectDetail}">${seasonMeta.icon} <span class="res-label">${seasonMeta.effectShort}</span></div>
+              <div class="res-item" data-res-item="wood" title="${this.escapeHtml(baseTitles.wood)} · 60s net flow: ${this.formatFlowRate(flows.wood)}">🪵 <span data-res-value="wood">${r.wood}</span>${this.renderTrendBadgeHtml("wood", flows.wood)} <span class="res-label">Wood</span></div>
+              <div class="res-item" data-res-item="planks" title="${this.escapeHtml(baseTitles.planks)} · 60s net flow: ${this.formatFlowRate(flows.planks)}">🪚 <span data-res-value="planks">${r.planks}</span>${this.renderTrendBadgeHtml("planks", flows.planks)} <span class="res-label">Planks</span></div>
+              <div class="res-item" data-res-item="stone" title="${this.escapeHtml(baseTitles.stone)} · 60s net flow: ${this.formatFlowRate(flows.stone)}">🪨 <span data-res-value="stone">${r.stone}</span>${this.renderTrendBadgeHtml("stone", flows.stone)} <span class="res-label">Stone</span></div>
+              <div class="res-item" data-res-item="food" title="${this.escapeHtml(baseTitles.food)} · 60s net flow: ${this.formatFlowRate(flows.food)}">🌾 <span data-res-value="food">${r.food}</span>${this.renderTrendBadgeHtml("food", flows.food)} <span class="res-label">Food</span></div>
+              <div class="res-item" data-res-item="bread" title="${this.escapeHtml(baseTitles.bread)} · 60s net flow: ${this.formatFlowRate(flows.bread)}">🥐 <span data-res-value="bread">${r.bread}</span>${this.renderTrendBadgeHtml("bread", flows.bread)} <span class="res-label">Bread</span></div>
+              <div class="res-item" data-res-item="tools" title="${this.escapeHtml(baseTitles.tools)} · 60s net flow: ${this.formatFlowRate(flows.tools)}">⚒️ <span data-res-value="tools">${r.tools}</span>${this.renderTrendBadgeHtml("tools", flows.tools)} <span class="res-label">Tools</span></div>
+              <div class="res-item ${overHousing ? "res-item--warn" : ""}" data-pop-item="1" title="${overHousing ? "Over housing capacity! Build a Cottage or Tavern — unhoused villagers work 20% slower" : "Villagers / Housing capacity"}">👥 ${pop}/${maxPop}${overHousing ? " 🏡?" : ""}</div>
+              <div class="res-item" data-coziness-item="1" title="${this.escapeHtml(cozinessTooltip)}">✨ ${coziness}</div>
+              <div class="res-item res-item--festival" data-festival-timer="1" style="${festivalActive ? "" : "display:none;"}" title="Village Festival active! +20 Coziness and +25% villager speed">🎉 Festival ${Math.ceil(this.sim.festivalTimer)}s</div>
+              <div class="res-item res-item--season" data-season-item="1" data-season-key="${season}" title="${seasonMeta.label}: ${seasonMeta.effectDetail}"><span data-season-icon="1">${seasonMeta.icon}</span> <span class="res-label" data-season-label="1">${seasonMeta.effectShort}</span></div>
             </div>
           </div>
-          ${this.renderRosterHtml()}
+          <div class="roster-strip" data-roster-strip="1" style="${pop > 0 ? "" : "display:none;"}">
+            <div class="roster-title" data-roster-title="1">Villagers (${pop})</div>
+          </div>
         </div>
 
         <div class="glass-bar controls-group">
@@ -392,12 +672,12 @@ export class CozyHud {
         </div>
       </div>
 
-      ${this.renderInspectorHtml()}
+      <div data-inspector-slot="1">${this.renderInspectorHtml()}</div>
       ${this.saveModalOpen ? this.renderSaveModalHtml() : ""}
       ${this.newIslandModalOpen ? this.renderNewIslandModalHtml() : ""}
 
       <div class="hud-bottom-wrap">
-        <div class="hint-bar">${hintText}</div>
+        <div class="hint-bar" data-hint-bar="1">${hintText}</div>
         <div class="toolbar-container">
           <div class="toolbar-tabs">
             <button class="tab-btn ${this.activeTab === "build" ? "active" : ""}" data-tab="build">🏗️ Buildings</button>
@@ -418,6 +698,11 @@ export class CozyHud {
         </div>
       </div>
     `;
+
+    this.mainHudMounted = true;
+    this.rosterRows.clear();
+    this.syncRoster();
+    this.renderedInspectorKey = this.computeInspectorKey();
 
     if (this.newIslandModalOpen) {
       this.drawSeedPreviewCanvas();
@@ -473,35 +758,12 @@ export class CozyHud {
       .join("");
   }
 
-  private renderRosterHtml(): string {
-    if (this.sim.villagers.length === 0) return "";
-    const items = this.sim.villagers
-      .map((v) => {
-        const meta = JOB_META[v.job];
-        const trait = TRAIT_META[v.trait];
-        const unhoused = this.sim.isVillagerUnhoused(v.id);
-        return `
-          <div class="roster-item" data-villager="${v.id}" title="${trait.icon} ${trait.label}: ${trait.description}${unhoused ? " · Needs housing (-20% speed)" : ""}">
-            <div><strong>${meta.icon} ${v.name}</strong> · ${meta.label} <span class="roster-trait">${trait.icon}</span>${unhoused ? ` <span class="roster-warn" title="Needs housing (-20% speed)">🏡?</span>` : ""}</div>
-            <div class="roster-status">${v.statusText}</div>
-          </div>
-        `;
-      })
-      .join("");
-    return `
-      <div class="roster-strip">
-        <div class="roster-title">Villagers (${this.sim.villagers.length})</div>
-        ${items}
-      </div>
-    `;
-  }
-
   private renderInspectorHtml(): string {
     if (this.sim.selectedBuildingId) {
-      const b = this.sim.buildings.find((x) => x.id === this.sim.selectedBuildingId);
+      const b = this.sim.getBuildingById(this.sim.selectedBuildingId);
       if (!b) return "";
       const def = BUILDING_DEFS[b.kind];
-      const worker = b.workerId ? this.sim.villagers.find((v) => v.id === b.workerId) : null;
+      const worker = b.workerId ? this.sim.getVillagerById(b.workerId) : null;
       const isUpgradable = !def.decor && !def.walkable;
       const upCost = this.sim.getUpgradeCost(b);
       const canUpgrade = isUpgradable && b.constructed && b.level < 3 && this.sim.canAfford(upCost);
@@ -577,7 +839,7 @@ export class CozyHud {
     }
 
     if (this.sim.selectedVillagerId) {
-      const v = this.sim.villagers.find((x) => x.id === this.sim.selectedVillagerId);
+      const v = this.sim.getVillagerById(this.sim.selectedVillagerId);
       if (!v) return "";
       const meta = JOB_META[v.job];
       const trait = TRAIT_META[v.trait];
@@ -593,7 +855,7 @@ export class CozyHud {
             <span>${trait.icon} <strong>${trait.label}</strong></span>
             <span class="trait-desc">${trait.description}</span>
           </div>
-          ${unhoused ? `<div class="housing-warn-badge">🏡 Needs housing — -20% walk & work speed until a Cottage or Tavern is built.</div>` : ""}
+          <div class="housing-warn-badge" data-housing-warn="1" style="${unhoused ? "" : "display:none;"}">🏡 Needs housing — -20% walk & work speed until a Cottage or Tavern is built.</div>
           <div class="inspector-desc" data-inspector-status="1" style="color:var(--text-cream)">${v.statusText}</div>
         </div>
       `;
@@ -886,6 +1148,34 @@ export class CozyHud {
       .replace(/"/g, "&quot;");
   }
 
+  private bindInspectorEvents(slot: HTMLElement): void {
+    const closeBtn = slot.querySelector<HTMLElement>("[data-close-inspector]");
+    closeBtn?.addEventListener("click", () => {
+      this.sim.selectedBuildingId = null;
+      this.sim.selectedVillagerId = null;
+      this.syncInspector();
+    });
+
+    const hostFestivalBtn = slot.querySelector<HTMLElement>("[data-host-festival]");
+    hostFestivalBtn?.addEventListener("click", () => {
+      const id = hostFestivalBtn.dataset["hostFestival"];
+      this.sim.hostVillageFestival(id);
+    });
+
+    const upgradeBtn = slot.querySelector<HTMLElement>("[data-upgrade]");
+    upgradeBtn?.addEventListener("click", () => {
+      const id = upgradeBtn.dataset["upgrade"];
+      if (id) this.sim.upgradeBuilding(id);
+    });
+
+    const removeBtn = slot.querySelector<HTMLElement>("[data-remove-building]");
+    removeBtn?.addEventListener("click", () => {
+      const id = removeBtn.dataset["removeBuilding"];
+      const b = id ? this.sim.getBuildingById(id) : undefined;
+      if (b) this.sim.demolishAt(b.gx, b.gz);
+    });
+  }
+
   private bindEvents(): void {
     this.root.querySelectorAll<HTMLElement>("[data-tab]").forEach((el) => {
       el.addEventListener("click", () => {
@@ -894,9 +1184,11 @@ export class CozyHud {
       });
     });
 
-    this.root.querySelectorAll<HTMLElement>("[data-build]").forEach((el) => {
+    this.buildCardEls = [];
+    this.root.querySelectorAll<HTMLButtonElement>("[data-build]").forEach((el) => {
+      const building = el.dataset["build"] as BuildingKind;
+      this.buildCardEls.push({ kind: building, el });
       el.addEventListener("click", () => {
-        const building = el.dataset["build"] as BuildingKind;
         this.setTool({ category: "build", building });
       });
     });
@@ -918,7 +1210,7 @@ export class CozyHud {
       el.addEventListener("click", () => {
         const tod = el.dataset["tod"] as TimeOfDay;
         this.callbacks.onTimeOfDayChange(tod);
-        this.render();
+        this.syncState();
       });
     });
 
@@ -926,27 +1218,27 @@ export class CozyHud {
       el.addEventListener("click", () => {
         const s = el.dataset["season"] as Season;
         this.callbacks.onSeasonChange(s);
-        this.render();
+        this.syncState();
       });
     });
 
     const autoSeasonBtn = this.root.querySelector<HTMLElement>("[data-autoseason]");
     autoSeasonBtn?.addEventListener("click", () => {
       this.sim.autoSeason = !this.sim.autoSeason;
-      this.render();
+      this.syncState();
     });
 
     this.root.querySelectorAll<HTMLElement>("[data-speed]").forEach((el) => {
       el.addEventListener("click", () => {
         this.sim.speedMultiplier = Number(el.dataset["speed"]);
-        this.render();
+        this.syncState();
       });
     });
 
     const muteBtn = this.root.querySelector<HTMLElement>("[data-mute]");
     muteBtn?.addEventListener("click", () => {
       this.audio.muted = !this.audio.muted;
-      this.render();
+      this.syncState();
     });
 
     const photoModeBtn = this.root.querySelector<HTMLElement>("[data-photo-mode]");
@@ -972,42 +1264,23 @@ export class CozyHud {
       this.render();
     });
 
-    this.root.querySelectorAll<HTMLElement>("[data-villager]").forEach((el) => {
-      el.addEventListener("click", () => {
-        const id = el.dataset["villager"] ?? null;
-        this.sim.selectedVillagerId = id;
-        this.sim.selectedBuildingId = null;
-        const v = this.sim.villagers.find((x) => x.id === id);
-        if (v) this.callbacks.onFocusPosition(v.x, v.z);
-        this.render();
-      });
-    });
-
-    const closeBtn = this.root.querySelector<HTMLElement>("[data-close-inspector]");
-    closeBtn?.addEventListener("click", () => {
+    // Event delegation on roster strip so dynamically patched villager rows keep working & preserve scroll
+    const rosterStrip = this.root.querySelector<HTMLElement>("[data-roster-strip]");
+    rosterStrip?.addEventListener("click", (ev) => {
+      const item = (ev.target as HTMLElement | null)?.closest<HTMLElement>("[data-villager]");
+      if (!item) return;
+      const id = item.dataset["villager"] ?? null;
+      this.sim.selectedVillagerId = id;
       this.sim.selectedBuildingId = null;
-      this.sim.selectedVillagerId = null;
-      this.render();
+      const v = id ? this.sim.getVillagerById(id) : undefined;
+      if (v) this.callbacks.onFocusPosition(v.x, v.z);
+      this.syncInspector();
     });
 
-    const hostFestivalBtn = this.root.querySelector<HTMLElement>("[data-host-festival]");
-    hostFestivalBtn?.addEventListener("click", () => {
-      const id = hostFestivalBtn.dataset["hostFestival"];
-      this.sim.hostVillageFestival(id);
-    });
-
-    const upgradeBtn = this.root.querySelector<HTMLElement>("[data-upgrade]");
-    upgradeBtn?.addEventListener("click", () => {
-      const id = upgradeBtn.dataset["upgrade"];
-      if (id) this.sim.upgradeBuilding(id);
-    });
-
-    const removeBtn = this.root.querySelector<HTMLElement>("[data-remove-building]");
-    removeBtn?.addEventListener("click", () => {
-      const id = removeBtn.dataset["removeBuilding"];
-      const b = this.sim.buildings.find((x) => x.id === id);
-      if (b) this.sim.demolishAt(b.gx, b.gz);
-    });
+    const inspectorSlot = this.root.querySelector<HTMLElement>("[data-inspector-slot]");
+    if (inspectorSlot) {
+      this.bindInspectorEvents(inspectorSlot);
+    }
 
     // Shared backdrop close handler
     if (this.isModalOpen) {
