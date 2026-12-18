@@ -179,9 +179,73 @@ export class CozyHud {
   }
 
   /**
-   * Updates villager roster and inspector status text in place without replacing interactive DOM nodes.
+   * Formats a per-minute resource flow rate as a compact trend label.
+   */
+  private formatFlowRate(rate: number): string {
+    const rounded = Math.round(rate);
+    if (rounded > 0) return `+${rounded}/m`;
+    if (rounded < 0) return `${rounded}/m`;
+    return "0/m";
+  }
+
+  private renderTrendBadgeHtml(resource: string, rate: number): string {
+    const rounded = Math.round(rate);
+    const cls =
+      rounded > 0
+        ? "res-trend res-trend--pos"
+        : rounded < 0
+          ? "res-trend res-trend--neg"
+          : "res-trend res-trend--flat";
+    const text = rounded === 0 ? "" : this.formatFlowRate(rounded);
+    return `<span class="${cls}" data-flow="${resource}">${text}</span>`;
+  }
+
+  /**
+   * Updates villager roster, resource flow trends, festival countdown, and inspector status text in place
+   * without replacing interactive DOM nodes.
    */
   public refreshDynamicText(): void {
+    const flows = this.sim.getResourceFlowRates();
+    for (const key of ["wood", "planks", "stone", "food", "bread", "tools"] as const) {
+      const rate = Math.round(flows[key]);
+      const badgeEl = this.root.querySelector<HTMLElement>(`[data-flow="${key}"]`);
+      if (badgeEl) {
+        const nextText = rate === 0 ? "" : this.formatFlowRate(rate);
+        if (badgeEl.textContent !== nextText) {
+          badgeEl.textContent = nextText;
+        }
+        badgeEl.classList.toggle("res-trend--pos", rate > 0);
+        badgeEl.classList.toggle("res-trend--neg", rate < 0);
+        badgeEl.classList.toggle("res-trend--flat", rate === 0);
+      }
+      const itemEl = this.root.querySelector<HTMLElement>(`[data-res-item="${key}"]`);
+      if (itemEl) {
+        const baseTitle = itemEl.dataset["baseTitle"] ?? "";
+        const nextTitle = `${baseTitle} · 60s net flow: ${this.formatFlowRate(rate)}`;
+        if (itemEl.title !== nextTitle) {
+          itemEl.title = nextTitle;
+        }
+      }
+    }
+
+    const festTimerEl = this.root.querySelector<HTMLElement>("[data-festival-timer]");
+    if (festTimerEl && this.sim.isFestivalActive()) {
+      const secs = Math.ceil(this.sim.festivalTimer);
+      const nextLabel = `🎉 Festival ${secs}s`;
+      if (festTimerEl.textContent !== nextLabel) {
+        festTimerEl.textContent = nextLabel;
+      }
+    }
+
+    const festBtnEl = this.root.querySelector<HTMLElement>("[data-festival-btn]");
+    if (festBtnEl && this.sim.isFestivalActive()) {
+      const secs = Math.ceil(this.sim.festivalTimer);
+      const nextLabel = `🎉 Festival Active (${secs}s)`;
+      if (festBtnEl.textContent !== nextLabel) {
+        festBtnEl.textContent = nextLabel;
+      }
+    }
+
     for (const v of this.sim.villagers) {
       const statusEl = this.root.querySelector<HTMLElement>(
         `[data-villager="${v.id}"] .roster-status`,
@@ -227,16 +291,47 @@ export class CozyHud {
     }
 
     const r = this.sim.resources;
+    const flows = this.sim.getResourceFlowRates();
     const pop = this.sim.villagers.length;
     const maxPop = this.sim.getMaxPopulation();
     const overHousing = this.sim.isOverHousingCapacity();
     const coziness = this.sim.getCoziness();
     const speedBonusPct = Math.round((this.sim.getToolSpeedBonus() - 1) * 100);
     const breadBonusPct = Math.round((this.sim.getBreadSpeedBonus() - 1) * 100);
+    const wellFed = this.sim.getWellFedStatus();
+    const festivalActive = this.sim.isFestivalActive();
     const tod = this.sim.timeOfDay;
     const season = this.sim.season;
     const seasonMeta = SEASON_META[season];
     const cfg = this.sim.getIslandConfig();
+
+    const woodTitle = "Wood (from Lumberjacks)";
+    const planksTitle = "Planks (from Sawmill — requires 2 Wood)";
+    const stoneTitle = "Stone (from Quarry & Smith mining)";
+    const foodTitle = `Food (Wheat & Fish — baked into Bread or eaten for cozy meals)`;
+    const breadTitle = wellFed.active
+      ? wellFed.source === "bread"
+        ? `Bread (+${breadBonusPct}% stock speed · Well-Fed on Bread: +12% speed & +6 ✨)`
+        : `Bread (+${breadBonusPct}% stock speed · Well-Fed on Food: +5% speed & +2 ✨)`
+      : `Bread (from Bakery — +${breadBonusPct}% speed & Coziness, keeps villagers Well-Fed)`;
+    const toolsTitle = `Tools (forged at Smithy from 2 Stone + 1 Wood — +${speedBonusPct}% work speed)`;
+
+    const cozinessParts: string[] = [];
+    if (seasonMeta.hearthCozinessBonus > 0) {
+      cozinessParts.push(`+${seasonMeta.hearthCozinessBonus} winter hearth per Tavern/Bakery`);
+    }
+    if (wellFed.active) {
+      cozinessParts.push(
+        `+${wellFed.cozinessBonus} Well-Fed (${wellFed.source === "bread" ? "Bread" : "Food"})`,
+      );
+    }
+    if (festivalActive) {
+      cozinessParts.push("+20 Village Festival");
+    }
+    const cozinessTooltip =
+      cozinessParts.length > 0
+        ? `Village Coziness (${cozinessParts.join(" · ")})`
+        : "Village Coziness";
 
     const hintText =
       this.activeTool.category === "build"
@@ -257,14 +352,19 @@ export class CozyHud {
               <span class="backend-badge">${this.backend}</span>
             </div>
             <div class="resource-group">
-              <div class="res-item" title="Wood (from Lumberjacks)">🪵 ${r.wood} <span class="res-label">Wood</span></div>
-              <div class="res-item" title="Planks (from Sawmill — used for upgrades & landmarks)">🪚 ${r.planks} <span class="res-label">Planks</span></div>
-              <div class="res-item" title="Stone (from Quarry & Smith mining)">🪨 ${r.stone} <span class="res-label">Stone</span></div>
-              <div class="res-item" title="Food (Wheat & Fish)">🌾 ${r.food} <span class="res-label">Food</span></div>
-              <div class="res-item" title="Bread (from Bakery — +${breadBonusPct}% walk/work speed & Coziness)">🥐 ${r.bread} <span class="res-label">Bread</span></div>
-              <div class="res-item" title="Tools boost villager speed (+${speedBonusPct}%)">⚒️ ${r.tools} <span class="res-label">Tools</span></div>
+              <div class="res-item" data-res-item="wood" data-base-title="${this.escapeHtml(woodTitle)}" title="${this.escapeHtml(woodTitle)} · 60s net flow: ${this.formatFlowRate(flows.wood)}">🪵 ${r.wood}${this.renderTrendBadgeHtml("wood", flows.wood)} <span class="res-label">Wood</span></div>
+              <div class="res-item" data-res-item="planks" data-base-title="${this.escapeHtml(planksTitle)}" title="${this.escapeHtml(planksTitle)} · 60s net flow: ${this.formatFlowRate(flows.planks)}">🪚 ${r.planks}${this.renderTrendBadgeHtml("planks", flows.planks)} <span class="res-label">Planks</span></div>
+              <div class="res-item" data-res-item="stone" data-base-title="${this.escapeHtml(stoneTitle)}" title="${this.escapeHtml(stoneTitle)} · 60s net flow: ${this.formatFlowRate(flows.stone)}">🪨 ${r.stone}${this.renderTrendBadgeHtml("stone", flows.stone)} <span class="res-label">Stone</span></div>
+              <div class="res-item" data-res-item="food" data-base-title="${this.escapeHtml(foodTitle)}" title="${this.escapeHtml(foodTitle)} · 60s net flow: ${this.formatFlowRate(flows.food)}">🌾 ${r.food}${this.renderTrendBadgeHtml("food", flows.food)} <span class="res-label">Food</span></div>
+              <div class="res-item" data-res-item="bread" data-base-title="${this.escapeHtml(breadTitle)}" title="${this.escapeHtml(breadTitle)} · 60s net flow: ${this.formatFlowRate(flows.bread)}">🥐 ${r.bread}${this.renderTrendBadgeHtml("bread", flows.bread)} <span class="res-label">Bread</span></div>
+              <div class="res-item" data-res-item="tools" data-base-title="${this.escapeHtml(toolsTitle)}" title="${this.escapeHtml(toolsTitle)} · 60s net flow: ${this.formatFlowRate(flows.tools)}">⚒️ ${r.tools}${this.renderTrendBadgeHtml("tools", flows.tools)} <span class="res-label">Tools</span></div>
               <div class="res-item ${overHousing ? "res-item--warn" : ""}" title="${overHousing ? "Over housing capacity! Build a Cottage or Tavern — unhoused villagers work 20% slower" : "Villagers / Housing capacity"}">👥 ${pop}/${maxPop}${overHousing ? " 🏡?" : ""}</div>
-              <div class="res-item" title="Village Coziness${seasonMeta.hearthCozinessBonus > 0 ? ` (includes +${seasonMeta.hearthCozinessBonus} winter hearth bonus per Tavern & Bakery)` : ""}">✨ ${coziness}</div>
+              <div class="res-item" title="${this.escapeHtml(cozinessTooltip)}">✨ ${coziness}</div>
+              ${
+                festivalActive
+                  ? `<div class="res-item res-item--festival" data-festival-timer="1" title="Village Festival active! +20 Coziness and +25% villager speed">🎉 Festival ${Math.ceil(this.sim.festivalTimer)}s</div>`
+                  : ""
+              }
               <div class="res-item res-item--season" title="${seasonMeta.label}: ${seasonMeta.effectDetail}">${seasonMeta.icon} <span class="res-label">${seasonMeta.effectShort}</span></div>
             </div>
           </div>
@@ -422,6 +522,29 @@ export class CozyHud {
               ? `+${def.coziness} Coziness`
               : `Level ${b.level} · +${def.coziness * b.level} Coziness`;
 
+      const isFestivalVenue = b.constructed && (b.kind === "town_hall" || b.kind === "tavern");
+      const festCost = this.sim.getFestivalCost();
+      const festParts: string[] = [];
+      if (festCost.bread) festParts.push(`🥐${festCost.bread}`);
+      if (festCost.planks) festParts.push(`🪚${festCost.planks}`);
+      if (festCost.wood) festParts.push(`🪵${festCost.wood}`);
+      if (festCost.tools) festParts.push(`⚒️${festCost.tools}`);
+      const canHostFestival = this.sim.canHostFestival();
+      const festivalActive = this.sim.isFestivalActive();
+
+      const refund = this.sim.getDemolishRefund(b);
+      const refundParts: string[] = [];
+      if (refund.wood) refundParts.push(`🪵${refund.wood}`);
+      if (refund.planks) refundParts.push(`🪚${refund.planks}`);
+      if (refund.stone) refundParts.push(`🪨${refund.stone}`);
+      if (refund.food) refundParts.push(`🌾${refund.food}`);
+      if (refund.bread) refundParts.push(`🥐${refund.bread}`);
+      if (refund.tools) refundParts.push(`⚒️${refund.tools}`);
+      const removeTitle =
+        refundParts.length > 0
+          ? `Demolish building (refunds ${refundParts.join(" ")})`
+          : "Demolish building";
+
       return `
         <div class="inspector-card">
           <div class="inspector-header">
@@ -430,6 +553,15 @@ export class CozyHud {
           </div>
           <div class="inspector-desc">${def.description}</div>
           <div class="inspector-desc" data-inspector-status="1" style="color:var(--text-cream)">${statusLine}</div>
+          ${
+            isFestivalVenue
+              ? `<button class="btn-festival" data-host-festival="${b.id}" data-festival-btn="1" ${canHostFestival ? "" : "disabled"} title="Spend surplus goods for a 40s Village Festival (+20 ✨ Coziness & +25% speed)">${
+                  festivalActive
+                    ? `🎉 Festival Active (${Math.ceil(this.sim.festivalTimer)}s)`
+                    : `🎉 Host Village Festival (${festParts.join(" ")})`
+                }</button>`
+              : ""
+          }
           <div class="inspector-actions">
             ${
               isUpgradable
@@ -438,7 +570,7 @@ export class CozyHud {
                   : `<button class="btn-primary" disabled>${b.constructed ? "Max Level ✨" : "Building..."}</button>`
                 : ""
             }
-            ${b.kind !== "town_hall" ? `<button class="btn-danger" data-remove-building="${b.id}">Remove</button>` : ""}
+            ${b.kind !== "town_hall" ? `<button class="btn-danger" data-remove-building="${b.id}" title="${this.escapeHtml(removeTitle)}">Remove</button>` : ""}
           </div>
         </div>
       `;
@@ -856,6 +988,12 @@ export class CozyHud {
       this.sim.selectedBuildingId = null;
       this.sim.selectedVillagerId = null;
       this.render();
+    });
+
+    const hostFestivalBtn = this.root.querySelector<HTMLElement>("[data-host-festival]");
+    hostFestivalBtn?.addEventListener("click", () => {
+      const id = hostFestivalBtn.dataset["hostFestival"];
+      this.sim.hostVillageFestival(id);
     });
 
     const upgradeBtn = this.root.querySelector<HTMLElement>("[data-upgrade]");

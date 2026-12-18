@@ -271,6 +271,36 @@ body,
   border: 1px solid rgba(244, 219, 179, 0.18);
 }
 
+.res-item--festival {
+  padding: 2px 9px;
+  border-radius: 999px;
+  color: #24190d;
+  background: linear-gradient(135deg, #ffe27a, #f4b740);
+  border: 1px solid rgba(255, 236, 166, 0.9);
+  box-shadow: 0 0 12px rgba(244, 183, 64, 0.45);
+  font-size: 12px;
+  font-weight: 800;
+}
+
+.res-trend {
+  font-size: 10px;
+  font-weight: 800;
+  letter-spacing: -0.2px;
+  margin-left: 1px;
+}
+
+.res-trend--pos {
+  color: #9be88b;
+}
+
+.res-trend--neg {
+  color: #ff9c90;
+}
+
+.res-trend--flat {
+  display: none;
+}
+
 .roster-warn {
   font-size: 11px;
   color: #ffd166;
@@ -496,6 +526,29 @@ body,
 
 .btn-primary:disabled {
   opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.btn-festival {
+  width: 100%;
+  background: linear-gradient(135deg, rgba(255, 222, 118, 0.24), rgba(240, 165, 73, 0.24));
+  color: #ffe8a3;
+  border: 1px solid rgba(240, 185, 73, 0.55);
+  border-radius: 10px;
+  padding: 7px 10px;
+  font-size: 12px;
+  font-weight: 800;
+  cursor: pointer;
+  transition: all 0.14s ease;
+}
+
+.btn-festival:hover:not(:disabled) {
+  background: linear-gradient(135deg, rgba(255, 222, 118, 0.36), rgba(240, 165, 73, 0.36));
+  transform: translateY(-1px);
+}
+
+.btn-festival:disabled {
+  opacity: 0.5;
   cursor: not-allowed;
 }
 

@@ -113,6 +113,40 @@ const CHIMNEY_OFFSETS: Partial<
 
 const SEASON_CYCLE: readonly Season[] = ["spring", "summer", "autumn", "winter"];
 
+const RESOURCE_KEYS: readonly (keyof ResourceBag)[] = [
+  "wood",
+  "planks",
+  "stone",
+  "food",
+  "bread",
+  "tools",
+];
+
+const RESOURCE_ICONS: Record<keyof ResourceBag, string> = {
+  wood: "🪵",
+  planks: "🪚",
+  stone: "🪨",
+  food: "🌾",
+  bread: "🥐",
+  tools: "⚒️",
+};
+
+const FESTIVAL_COLORS: readonly number[] = [0xffd166, 0xff8fab, 0x80ed99, 0x72efdd, 0xfbf4e6];
+const FESTIVAL_EMOTES: readonly string[] = ["🎉", "🎵", "✨", "🥐", "💛"];
+
+interface ResourceFlowEvent {
+  time: number;
+  resource: keyof ResourceBag;
+  delta: number;
+}
+
+export interface WellFedStatus {
+  active: boolean;
+  source: "bread" | "food" | "none";
+  speedBonus: number;
+  cozinessBonus: number;
+}
+
 function isTreeTile(t: GridTile): boolean {
   return t.prop === "tree_pine" || t.prop === "tree_oak";
 }
@@ -126,6 +160,13 @@ function isFarmTile(t: GridTile): boolean {
 }
 
 export class VillageSimulation {
+  public static readonly FESTIVAL_COST: Partial<ResourceBag> = {
+    bread: 5,
+    planks: 2,
+    tools: 1,
+  };
+  public static readonly FESTIVAL_DURATION = 40;
+
   public resources: ResourceBag = {
     wood: 38,
     stone: 16,
@@ -143,6 +184,9 @@ export class VillageSimulation {
   public autoSeason = false;
   public selectedBuildingId: string | null = null;
   public selectedVillagerId: string | null = null;
+  public festivalTimer = 0;
+  public wellFedTimer = 0;
+  public wellFedSource: "bread" | "food" | "none" = "none";
 
   public onStateChanged: (() => void) | null = null;
   public onAtmosphereChanged: ((tod: TimeOfDay, season: Season) => void) | null = null;
@@ -156,6 +200,13 @@ export class VillageSimulation {
   private nextId = 1;
   private nameIndex = 0;
   private navVersion = 1;
+  private simTime = 0;
+  private flowEvents: ResourceFlowEvent[] = [];
+  private plantedTreeTiles = new Set<string>();
+  private mealTimer = 0;
+  private mealVillagerIndex = 0;
+  private toolWearTimer = 0;
+  private festivalParticleTimer = 0;
   private walkableComponents: Int32Array | null = null;
   private walkableComponentsNavVersion = -1;
   private claimedTiles = new Map<string, string>();
@@ -312,6 +363,11 @@ export class VillageSimulation {
     }
     // Warm fresh bread adds cozy village morale
     score += Math.min(this.resources.bread, 10);
+    // Well-Fed & Village Festival morale bonuses
+    score += this.getWellFedStatus().cozinessBonus;
+    if (this.isFestivalActive()) {
+      score += 20;
+    }
     return score;
   }
 
@@ -321,6 +377,137 @@ export class VillageSimulation {
 
   public getBreadSpeedBonus(): number {
     return 1 + Math.min(this.resources.bread, 10) * 0.03;
+  }
+
+  public getWellFedStatus(): WellFedStatus {
+    if (this.wellFedTimer > 0 && this.wellFedSource === "bread") {
+      return { active: true, source: "bread", speedBonus: 0.12, cozinessBonus: 6 };
+    }
+    if (this.wellFedTimer > 0 && this.wellFedSource === "food") {
+      return { active: true, source: "food", speedBonus: 0.05, cozinessBonus: 2 };
+    }
+    return { active: false, source: "none", speedBonus: 0, cozinessBonus: 0 };
+  }
+
+  public getWellFedSpeedBonus(): number {
+    return 1 + this.getWellFedStatus().speedBonus;
+  }
+
+  public isFestivalActive(): boolean {
+    return this.festivalTimer > 0;
+  }
+
+  public getFestivalSpeedBonus(): number {
+    return this.festivalTimer > 0 ? 1.25 : 1.0;
+  }
+
+  public getFestivalCost(): Partial<ResourceBag> {
+    return VillageSimulation.FESTIVAL_COST;
+  }
+
+  public canHostFestival(): boolean {
+    if (this.festivalTimer > 0) return false;
+    const hasVenue = this.buildings.some(
+      (b) => b.constructed && (b.kind === "town_hall" || b.kind === "tavern"),
+    );
+    return hasVenue && this.canAfford(VillageSimulation.FESTIVAL_COST);
+  }
+
+  public hostVillageFestival(venueBuildingId?: string): boolean {
+    if (!this.canHostFestival()) return false;
+
+    this.spend(VillageSimulation.FESTIVAL_COST);
+    this.festivalTimer = VillageSimulation.FESTIVAL_DURATION;
+    this.festivalParticleTimer = 0;
+
+    const venue =
+      (venueBuildingId
+        ? this.buildings.find((b) => b.id === venueBuildingId && b.constructed)
+        : undefined) ??
+      this.buildings.find((b) => b.kind === "tavern" && b.constructed) ??
+      this.buildings.find((b) => b.kind === "town_hall" && b.constructed);
+
+    if (venue) {
+      for (const color of FESTIVAL_COLORS) {
+        this.spawnParticles(
+          venue.mesh.position.x + (Math.random() - 0.5) * 1.4,
+          venue.mesh.position.y + 1.5,
+          venue.mesh.position.z + (Math.random() - 0.5) * 1.4,
+          color,
+          6,
+        );
+      }
+      this.spawnPopup(
+        venue.mesh.position.x,
+        venue.mesh.position.y + 2.3,
+        venue.mesh.position.z,
+        "🎉 Village Festival! +20 ✨ & +25% Speed",
+        "#ffe484",
+      );
+    }
+
+    for (const v of this.villagers) {
+      const icon = FESTIVAL_EMOTES[Math.floor(Math.random() * FESTIVAL_EMOTES.length)]!;
+      this.spawnEmote({
+        villagerId: v.id,
+        x: v.x + v.sepX,
+        y: v.mesh.position.y + 1.45,
+        z: v.z + v.sepZ,
+        icon,
+        duration: 2.8,
+      });
+    }
+
+    this.audio.playComplete();
+    this.onStateChanged?.();
+    return true;
+  }
+
+  private recordResourceFlow(resource: keyof ResourceBag, delta: number): void {
+    if (delta === 0) return;
+    this.flowEvents.push({ time: this.simTime, resource, delta });
+    this.pruneFlowEvents();
+  }
+
+  private pruneFlowEvents(): void {
+    const cutoff = this.simTime - 60;
+    let firstValid = 0;
+    while (firstValid < this.flowEvents.length && this.flowEvents[firstValid]!.time < cutoff) {
+      firstValid++;
+    }
+    if (firstValid > 0) {
+      this.flowEvents.splice(0, firstValid);
+    }
+  }
+
+  public getResourceFlowRates(): ResourceBag {
+    this.pruneFlowEvents();
+    const totals: ResourceBag = {
+      wood: 0,
+      stone: 0,
+      food: 0,
+      tools: 0,
+      planks: 0,
+      bread: 0,
+    };
+    for (const ev of this.flowEvents) {
+      totals[ev.resource] += ev.delta;
+    }
+    return totals;
+  }
+
+  private produceResource(resource: keyof ResourceBag, amount: number): void {
+    if (amount <= 0) return;
+    this.resources[resource] += amount;
+    this.recordResourceFlow(resource, amount);
+  }
+
+  private consumeEconomyResource(resource: keyof ResourceBag, amount: number): void {
+    if (amount <= 0) return;
+    const actual = Math.min(this.resources[resource], amount);
+    if (actual <= 0) return;
+    this.resources[resource] -= actual;
+    this.recordResourceFlow(resource, -actual);
   }
 
   public canAfford(cost: Partial<ResourceBag>): boolean {
@@ -385,15 +572,20 @@ export class VillageSimulation {
     const def = BUILDING_DEFS[kind];
     this.spend(def.cost);
 
-    // Clear any tree/rock on the tile (granting a tiny cozy refund)
+    // Clear any tree/rock on the tile (refund wood only for naturally grown trees, not freshly planted ones)
     const tile = this.world.getTile(gx, gz);
+    const tileKey = this.tileKey(gx, gz);
     if (tile?.prop === "tree_pine" || tile?.prop === "tree_oak") {
-      this.resources.wood += 2;
+      if (!this.plantedTreeTiles.has(tileKey)) {
+        this.resources.wood += 2;
+      }
+      this.plantedTreeTiles.delete(tileKey);
       this.world.setTileProp(gx, gz, null);
     } else if (tile?.prop === "rock") {
       this.resources.stone += 2;
       this.world.setTileProp(gx, gz, null);
     } else if (tile?.prop === "stump") {
+      this.plantedTreeTiles.delete(tileKey);
       this.world.setTileProp(gx, gz, null);
     }
 
@@ -672,13 +864,48 @@ export class VillageSimulation {
     this.onStateChanged?.();
   }
 
-  public getUpgradeCost(b: BuildingInstance): Partial<ResourceBag> {
+  public getUpgradeCostForLevel(level: number): Partial<ResourceBag> {
     return {
-      wood: 4 * b.level,
-      planks: b.level >= 1 ? 2 * b.level : 0,
-      stone: 3 * b.level,
-      tools: b.level >= 2 ? 1 : 0,
+      wood: 4 * level,
+      planks: level >= 1 ? 2 * level : 0,
+      stone: 3 * level,
+      tools: level >= 2 ? 1 : 0,
     };
+  }
+
+  public getUpgradeCost(b: BuildingInstance): Partial<ResourceBag> {
+    return this.getUpgradeCostForLevel(b.level);
+  }
+
+  public getDemolishRefund(b: BuildingInstance): Partial<ResourceBag> {
+    const def = BUILDING_DEFS[b.kind];
+    const totalSpent: ResourceBag = {
+      wood: def.cost.wood ?? 0,
+      planks: def.cost.planks ?? 0,
+      stone: def.cost.stone ?? 0,
+      food: def.cost.food ?? 0,
+      bread: def.cost.bread ?? 0,
+      tools: def.cost.tools ?? 0,
+    };
+
+    for (let lvl = 1; lvl < b.level; lvl++) {
+      const up = this.getUpgradeCostForLevel(lvl);
+      totalSpent.wood += up.wood ?? 0;
+      totalSpent.planks += up.planks ?? 0;
+      totalSpent.stone += up.stone ?? 0;
+      totalSpent.food += up.food ?? 0;
+      totalSpent.bread += up.bread ?? 0;
+      totalSpent.tools += up.tools ?? 0;
+    }
+
+    const refund: Partial<ResourceBag> = {};
+    for (const key of RESOURCE_KEYS) {
+      const spent = totalSpent[key];
+      if (spent <= 0) continue;
+      const amt = key === "tools" ? Math.max(1, Math.floor(spent * 0.5)) : Math.floor(spent * 0.5);
+      if (amt > 0) refund[key] = amt;
+    }
+    return refund;
   }
 
   public upgradeBuilding(buildingId: string): boolean {
@@ -747,15 +974,31 @@ export class VillageSimulation {
       if (this.selectedBuildingId === b.id) this.selectedBuildingId = null;
       this.releaseTileClaimAt(gx, gz);
 
-      // Partial cozy refund
+      // Partial cozy refund (50% of all spent build & upgrade resources, min 1 for single-tool costs)
       const def = BUILDING_DEFS[b.kind];
-      this.resources.wood += Math.floor((def.cost.wood ?? 0) * 0.5);
-      this.resources.stone += Math.floor((def.cost.stone ?? 0) * 0.5);
-      if (def.housing && this.isOverHousingCapacity()) {
-        const pos = this.world.gridToWorld(gx, gz);
+      const refund = this.getDemolishRefund(b);
+      const refundParts: string[] = [];
+      for (const key of RESOURCE_KEYS) {
+        const amt = refund[key] ?? 0;
+        if (amt > 0) {
+          this.resources[key] += amt;
+          refundParts.push(`+${amt} ${RESOURCE_ICONS[key]}`);
+        }
+      }
+      const pos = this.world.gridToWorld(gx, gz);
+      if (refundParts.length > 0) {
         this.spawnPopup(
           pos.x,
-          tile.elevation + 1.6,
+          tile.elevation + 1.35,
+          pos.z,
+          `Refund: ${refundParts.join(" ")}`,
+          "#b8f5a8",
+        );
+      }
+      if (def.housing && this.isOverHousingCapacity()) {
+        this.spawnPopup(
+          pos.x,
+          tile.elevation + 1.85,
           pos.z,
           "Housing low! Build a Cottage 🏡",
           "#ffd166",
@@ -771,6 +1014,7 @@ export class VillageSimulation {
     }
 
     if (tile.prop) {
+      this.plantedTreeTiles.delete(this.tileKey(gx, gz));
       this.world.setTileProp(gx, gz, null);
       this.releaseTileClaimAt(gx, gz);
       this.navVersion++;
@@ -810,6 +1054,7 @@ export class VillageSimulation {
         this.world.setTileTerrain(gx, gz, "grass");
       }
       this.world.setTileProp(gx, gz, Math.random() < 0.5 ? "tree_pine" : "tree_oak");
+      this.plantedTreeTiles.add(this.tileKey(gx, gz));
       this.navVersion++;
       this.audio.playPaint();
       return true;
@@ -817,6 +1062,7 @@ export class VillageSimulation {
 
     if (tile.terrain === paint) return false;
     if (tile.prop) {
+      this.plantedTreeTiles.delete(this.tileKey(gx, gz));
       this.world.setTileProp(gx, gz, null);
     }
     this.releaseTileClaimAt(gx, gz);
@@ -1154,6 +1400,9 @@ export class VillageSimulation {
 
     // Grow farmfields & regrow stumps into saplings over time
     if (simDt > 0) {
+      this.simTime += simDt;
+      this.updateUpkeepAndFestival(simDt);
+
       const cropGrowthMult = SEASON_META[this.season].cropGrowthMult;
       for (let gz = 0; gz < MAP_SIZE; gz++) {
         for (let gx = 0; gx < MAP_SIZE; gx++) {
@@ -1191,6 +1440,119 @@ export class VillageSimulation {
     this.updateWeatherParticles(dt, elapsed);
     this.updatePopups(dt, camera);
     this.updateEmotes(dt, camera);
+  }
+
+  private updateUpkeepAndFestival(simDt: number): void {
+    let stateDirty = false;
+
+    // 1. Well-Fed buff countdown & cozy periodic meal upkeep (non-punishing)
+    if (this.wellFedTimer > 0) {
+      this.wellFedTimer = Math.max(0, this.wellFedTimer - simDt);
+      if (this.wellFedTimer === 0 && this.wellFedSource !== "none") {
+        this.wellFedSource = "none";
+        stateDirty = true;
+      }
+    }
+
+    if (this.villagers.length > 0) {
+      const mealInterval = 30 / Math.max(1, this.villagers.length);
+      this.mealTimer += simDt;
+      if (this.mealTimer >= mealInterval) {
+        this.mealTimer -= mealInterval;
+        const diner = this.villagers[this.mealVillagerIndex % this.villagers.length]!;
+        this.mealVillagerIndex = (this.mealVillagerIndex + 1) % this.villagers.length;
+
+        if (this.resources.bread >= 1) {
+          this.consumeEconomyResource("bread", 1);
+          this.wellFedTimer = 38;
+          this.wellFedSource = "bread";
+          stateDirty = true;
+          this.spawnEmote({
+            villagerId: diner.id,
+            x: diner.x + diner.sepX,
+            y: diner.mesh.position.y + 1.4,
+            z: diner.z + diner.sepZ,
+            icon: "🥐",
+            duration: 1.8,
+          });
+        } else if (this.resources.food >= 1) {
+          this.consumeEconomyResource("food", 1);
+          this.wellFedTimer = 35;
+          this.wellFedSource = "food";
+          stateDirty = true;
+        }
+      }
+    }
+
+    // 2. Light cozy tool maintenance sink (only active once village has a Smithy or surplus tools)
+    const hasSmithy = this.buildings.some((b) => b.kind === "smithy" && b.constructed);
+    const canWearTools =
+      this.villagers.length >= 2 &&
+      ((hasSmithy && this.resources.tools >= 1) || this.resources.tools >= 2);
+    if (canWearTools) {
+      const wearInterval = Math.max(28, 64 - this.villagers.length * 3);
+      this.toolWearTimer += simDt;
+      if (this.toolWearTimer >= wearInterval) {
+        this.toolWearTimer -= wearInterval;
+        this.consumeEconomyResource("tools", 1);
+        stateDirty = true;
+      }
+    } else {
+      this.toolWearTimer = 0;
+    }
+
+    // 3. Village Festival countdown & festive confetti/emotes
+    if (this.festivalTimer > 0) {
+      this.festivalTimer = Math.max(0, this.festivalTimer - simDt);
+      this.festivalParticleTimer += simDt;
+      if (this.festivalParticleTimer >= 0.75) {
+        this.festivalParticleTimer = 0;
+        const anchors = this.buildings.filter(
+          (b) =>
+            b.constructed && (b.kind === "town_hall" || b.kind === "tavern" || b.kind === "well"),
+        );
+        const anchor = anchors[Math.floor(Math.random() * anchors.length)];
+        if (anchor) {
+          const color = FESTIVAL_COLORS[Math.floor(Math.random() * FESTIVAL_COLORS.length)]!;
+          this.spawnParticles(
+            anchor.mesh.position.x + (Math.random() - 0.5) * 2.4,
+            anchor.mesh.position.y + 1.6 + Math.random() * 0.5,
+            anchor.mesh.position.z + (Math.random() - 0.5) * 2.4,
+            color,
+            4,
+          );
+        }
+        if (this.villagers.length > 0 && Math.random() < 0.45) {
+          const v = this.villagers[Math.floor(Math.random() * this.villagers.length)]!;
+          const icon = FESTIVAL_EMOTES[Math.floor(Math.random() * FESTIVAL_EMOTES.length)]!;
+          this.spawnEmote({
+            villagerId: v.id,
+            x: v.x + v.sepX,
+            y: v.mesh.position.y + 1.4,
+            z: v.z + v.sepZ,
+            icon,
+            duration: 2.0,
+          });
+        }
+      }
+      if (this.festivalTimer === 0) {
+        const hall = this.buildings.find((b) => b.kind === "town_hall");
+        if (hall) {
+          this.spawnPopup(
+            hall.mesh.position.x,
+            hall.mesh.position.y + 2.1,
+            hall.mesh.position.z,
+            "Festival winds down — warm memories remain ✨",
+            "#ffe484",
+          );
+        }
+        stateDirty = true;
+      }
+    }
+
+    if (stateDirty) {
+      this.onStateChanged?.();
+    }
   }
 
   private updateWeatherParticles(dt: number, elapsed: number): void {
@@ -1497,6 +1859,8 @@ export class VillageSimulation {
 
     const toolBoost = this.getToolSpeedBonus();
     const breadBoost = this.getBreadSpeedBonus();
+    const wellFedBoost = this.getWellFedSpeedBonus();
+    const festivalBoost = this.getFestivalSpeedBonus();
     const workTraitBoost = this.getVillagerWorkSpeed(v);
     const unhousedMult = this.isVillagerUnhoused(v.id) ? 0.8 : 1.0;
     const seasonWalkMult = SEASON_META[this.season].walkSpeedMult;
@@ -1578,6 +1942,8 @@ export class VillageSimulation {
         pathBoost *
         traitWalkBoost *
         breadBoost *
+        wellFedBoost *
+        festivalBoost *
         seasonWalkMult *
         unhousedMult *
         (0.9 + toolBoost * 0.1);
@@ -1620,12 +1986,17 @@ export class VillageSimulation {
             v.state = "working";
             v.workTimer =
               this.getWorkDuration(v.job) /
-              (toolBoost * breadBoost * workTraitBoost * unhousedMult);
+              (toolBoost *
+                breadBoost *
+                wellFedBoost *
+                festivalBoost *
+                workTraitBoost *
+                unhousedMult);
           }
         } else {
           // Arrived home -> deposit carried resources
           if (v.carrying && v.carryingAmount > 0) {
-            this.resources[v.carrying] += v.carryingAmount;
+            this.produceResource(v.carrying, v.carryingAmount);
             const icon =
               v.carrying === "wood"
                 ? "🪵"
@@ -1706,7 +2077,13 @@ export class VillageSimulation {
         }
         const def = BUILDING_DEFS[site.kind];
         site.buildProgress +=
-          (dt * toolBoost * workTraitBoost * unhousedMult * (1 + (homeLevel - 1) * 0.35)) /
+          (dt *
+            toolBoost *
+            wellFedBoost *
+            festivalBoost *
+            workTraitBoost *
+            unhousedMult *
+            (1 + (homeLevel - 1) * 0.35)) /
           Math.max(def.buildTime, 1);
         v.statusText = `Building ${def.name} (${Math.min(99, Math.floor(site.buildProgress * 100))}%)`;
         if (Math.random() < dt * 4) {
@@ -2005,9 +2382,35 @@ export class VillageSimulation {
         startComps,
         pathOptions: { goalAdjacent: true },
       });
+      const canForge = this.resources.stone >= 2 && this.resources.wood >= 1;
+
+      if (!canForge) {
+        // Prioritize mining reachable rocks when forging inputs aren't ready
+        if (
+          rockTile &&
+          this.setVillagerDestination(v, rockTile.gx, rockTile.gz, { goalAdjacent: true })
+        ) {
+          v.targetTile = { gx: rockTile.gx, gz: rockTile.gz };
+          v.targetBuildingId = null;
+          v.state = "moving";
+          v.statusText = "Mining stone & iron ore";
+        } else if (this.resources.stone < 2) {
+          v.targetTile = null;
+          v.targetBuildingId = null;
+          v.statusText = "Waiting for Stone (needs 2 🪨)";
+          this.tickWaitEmote(v, dt, "🪨?");
+        } else {
+          v.targetTile = null;
+          v.targetBuildingId = null;
+          v.statusText = "Waiting for Wood (needs 1 🪵)";
+          this.tickWaitEmote(v, dt, "🪵?");
+        }
+        return;
+      }
+
       if (
         rockTile &&
-        Math.random() < 0.45 &&
+        Math.random() < 0.38 &&
         this.setVillagerDestination(v, rockTile.gx, rockTile.gz, { goalAdjacent: true })
       ) {
         v.targetTile = { gx: rockTile.gx, gz: rockTile.gz };
@@ -2031,9 +2434,14 @@ export class VillageSimulation {
     if (v.job === "baker") {
       v.targetTile = null;
       v.targetBuildingId = null;
+      if (this.resources.food < 2) {
+        v.statusText = "Waiting for Food (needs 2 🌾)";
+        this.tickWaitEmote(v, dt, "🌾?");
+        return;
+      }
       if (this.setVillagerDestination(v, home.gx, home.gz, { goalAdjacent: true })) {
         v.state = "moving";
-        v.statusText = this.resources.food >= 2 ? "Baking warm loaves" : "Kneading hearth dough";
+        v.statusText = "Baking warm loaves";
       } else {
         v.statusText = "Bakery unreachable — build a bridge!";
         this.tickWaitEmote(v, dt, "🌉?");
@@ -2044,10 +2452,14 @@ export class VillageSimulation {
     if (v.job === "sawyer") {
       v.targetTile = null;
       v.targetBuildingId = null;
+      if (this.resources.wood < 2) {
+        v.statusText = "Waiting for Wood (needs 2 🪵)";
+        this.tickWaitEmote(v, dt, "🪵?");
+        return;
+      }
       if (this.setVillagerDestination(v, home.gx, home.gz, { goalAdjacent: true })) {
         v.state = "moving";
-        v.statusText =
-          this.resources.wood >= 2 ? "Sawing timber into planks" : "Trimming scrap planks";
+        v.statusText = "Sawing timber into planks";
       } else {
         v.statusText = "Sawmill unreachable — build a bridge!";
         this.tickWaitEmote(v, dt, "🌉?");
@@ -2120,6 +2532,7 @@ export class VillageSimulation {
       const tile = this.world.getTile(v.targetTile.gx, v.targetTile.gz);
       v.targetTile = null;
       if (tile && (tile.prop === "tree_pine" || tile.prop === "tree_oak")) {
+        this.plantedTreeTiles.delete(this.tileKey(tile.gx, tile.gz));
         this.world.setTileProp(tile.gx, tile.gz, "stump");
         tile.regrowTimer = 0;
         this.navVersion++;
@@ -2174,8 +2587,8 @@ export class VillageSimulation {
       v.carryingAmount = 2 + bonus + (v.trait === "lucky_angler" ? 1 : 0);
       if (v.trait === "lucky_angler" && Math.random() < 0.3) {
         const luckyWood = Math.random() < 0.5;
-        if (luckyWood) this.resources.wood += 1;
-        else this.resources.stone += 1;
+        if (luckyWood) this.produceResource("wood", 1);
+        else this.produceResource("stone", 1);
         this.spawnPopup(v.x, vElev + 1.5, v.z, luckyWood ? "🍀 +1 🪵" : "🍀 +1 🪨", "#a8f0c6");
       }
       this.spawnParticles(v.x, vElev + 0.4, v.z, 0x7fd4ff, 6);
@@ -2194,49 +2607,64 @@ export class VillageSimulation {
     if (v.job === "smith") {
       const isMaster = v.trait === "master_smith";
       if (v.targetTile) {
+        v.targetTile = null;
         v.carrying = "stone";
         v.carryingAmount = 2 + bonus + (isMaster && Math.random() < 0.35 ? 1 : 0);
         v.statusText = "Hauling ore to the Smithy";
-      } else {
+        this.setVillagerDestination(v, home.gx, home.gz, { goalAdjacent: true });
+        v.state = "returning";
+        return;
+      }
+      if (this.resources.stone >= 2 && this.resources.wood >= 1) {
+        this.consumeEconomyResource("stone", 2);
+        this.consumeEconomyResource("wood", 1);
         v.carrying = "tools";
         v.carryingAmount = 1 + (isMaster && Math.random() < 0.35 ? 1 : 0);
-        this.resources.stone += 1;
         v.statusText = "Finished forging cozy tools!";
+        this.onStateChanged?.();
+        this.setVillagerDestination(v, home.gx, home.gz, { goalAdjacent: true });
+        v.state = "returning";
+        return;
       }
-      this.setVillagerDestination(v, home.gx, home.gz, { goalAdjacent: true });
-      v.state = "returning";
+      v.state = "idle";
+      v.statusText =
+        this.resources.stone < 2
+          ? "Waiting for Stone (needs 2 🪨)"
+          : "Waiting for Wood (needs 1 🪵)";
       return;
     }
 
     if (v.job === "baker") {
       if (this.resources.food >= 2) {
-        this.resources.food -= 2;
+        this.consumeEconomyResource("food", 2);
         v.carrying = "bread";
         v.carryingAmount = 2 + bonus;
-      } else {
-        v.carrying = "bread";
-        v.carryingAmount = 1;
+        this.onStateChanged?.();
+        this.spawnParticles(v.x, vElev + 0.7, v.z, 0xf7d288, 5);
+        this.setVillagerDestination(v, home.gx, home.gz, { goalAdjacent: true });
+        v.state = "returning";
+        v.statusText = "Fresh bread from the oven!";
+        return;
       }
-      this.spawnParticles(v.x, vElev + 0.7, v.z, 0xf7d288, 5);
-      this.setVillagerDestination(v, home.gx, home.gz, { goalAdjacent: true });
-      v.state = "returning";
-      v.statusText = "Fresh bread from the oven!";
+      v.state = "idle";
+      v.statusText = "Waiting for Food (needs 2 🌾)";
       return;
     }
 
     if (v.job === "sawyer") {
       if (this.resources.wood >= 2) {
-        this.resources.wood -= 2;
+        this.consumeEconomyResource("wood", 2);
         v.carrying = "planks";
         v.carryingAmount = 2 + bonus;
-      } else {
-        v.carrying = "planks";
-        v.carryingAmount = 1;
+        this.onStateChanged?.();
+        this.spawnParticles(v.x, vElev + 0.6, v.z, 0xd8a86a, 5);
+        this.setVillagerDestination(v, home.gx, home.gz, { goalAdjacent: true });
+        v.state = "returning";
+        v.statusText = "Stacking finished planks";
+        return;
       }
-      this.spawnParticles(v.x, vElev + 0.6, v.z, 0xd8a86a, 5);
-      this.setVillagerDestination(v, home.gx, home.gz, { goalAdjacent: true });
-      v.state = "returning";
-      v.statusText = "Stacking finished planks";
+      v.state = "idle";
+      v.statusText = "Waiting for Wood (needs 2 🪵)";
       return;
     }
 
@@ -2553,6 +2981,16 @@ export class VillageSimulation {
     }
     this.popups = [];
     this.claimedTiles.clear();
+    this.plantedTreeTiles.clear();
+    this.flowEvents = [];
+    this.simTime = 0;
+    this.festivalTimer = 0;
+    this.festivalParticleTimer = 0;
+    this.wellFedTimer = 0;
+    this.wellFedSource = "none";
+    this.mealTimer = 0;
+    this.mealVillagerIndex = 0;
+    this.toolWearTimer = 0;
     this.walkableComponents = null;
     this.walkableComponentsNavVersion = -1;
     this.selectedBuildingId = null;
