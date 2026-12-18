@@ -256,6 +256,36 @@ body,
   color: var(--text-muted);
 }
 
+.res-item--warn {
+  color: #ffd166;
+  background: rgba(229, 107, 93, 0.24);
+  border: 1px solid rgba(229, 107, 93, 0.55);
+  border-radius: 999px;
+  padding: 2px 8px;
+}
+
+.res-item--season {
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.08);
+  border: 1px solid rgba(244, 219, 179, 0.18);
+}
+
+.roster-warn {
+  font-size: 11px;
+  color: #ffd166;
+}
+
+.housing-warn-badge {
+  font-size: 11px;
+  line-height: 1.35;
+  color: #ffe3a3;
+  background: rgba(229, 107, 93, 0.2);
+  border: 1px solid rgba(229, 107, 93, 0.45);
+  border-radius: 10px;
+  padding: 6px 8px;
+}
+
 .controls-group {
   display: flex;
   align-items: center;

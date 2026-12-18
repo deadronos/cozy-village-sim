@@ -204,7 +204,12 @@ export interface VillagerInstance {
   targetZ: number;
   path: Array<{ x: number; z: number }>;
   pathNavVersion: number;
-  state: "idle" | "moving" | "working" | "returning";
+  state: "idle" | "moving" | "working" | "returning" | "socializing";
+  taskKind: "work" | "social";
+  socialHubId: string | null;
+  pathBlocked: boolean;
+  sepX: number;
+  sepZ: number;
   statusText: string;
   workTimer: number;
   targetTile: { gx: number; gz: number } | null;
@@ -455,11 +460,59 @@ export const JOB_META: Record<
   miner: { label: "Miner", icon: "⛏️", tunicColor: 0x5c6778, hatColor: 0xd4a438 },
 };
 
-export const SEASON_META: Record<Season, { label: string; icon: string }> = {
-  spring: { label: "Spring", icon: "🌸" },
-  summer: { label: "Summer", icon: "☀️" },
-  autumn: { label: "Autumn", icon: "🍂" },
-  winter: { label: "Winter", icon: "❄️" },
+export interface SeasonMeta {
+  label: string;
+  icon: string;
+  effectShort: string;
+  effectDetail: string;
+  cropGrowthMult: number;
+  harvestBonus: number;
+  walkSpeedMult: number;
+  hearthCozinessBonus: number;
+}
+
+export const SEASON_META: Record<Season, SeasonMeta> = {
+  spring: {
+    label: "Spring",
+    icon: "🌸",
+    effectShort: "+20% crop growth",
+    effectDetail: "Spring rains help farmfields grow 20% faster.",
+    cropGrowthMult: 1.2,
+    harvestBonus: 0,
+    walkSpeedMult: 1.0,
+    hearthCozinessBonus: 0,
+  },
+  summer: {
+    label: "Summer",
+    icon: "☀️",
+    effectShort: "+10% walk speed",
+    effectDetail: "Long sunny days give villagers +10% walking speed.",
+    cropGrowthMult: 1.0,
+    harvestBonus: 0,
+    walkSpeedMult: 1.1,
+    hearthCozinessBonus: 0,
+  },
+  autumn: {
+    label: "Autumn",
+    icon: "🍂",
+    effectShort: "+1 wheat harvest",
+    effectDetail: "Bountiful autumn harvest grants +1 bonus wheat per farm tile.",
+    cropGrowthMult: 1.0,
+    harvestBonus: 1,
+    walkSpeedMult: 1.0,
+    hearthCozinessBonus: 0,
+  },
+  winter: {
+    label: "Winter",
+    icon: "❄️",
+    effectShort: "0.55× crops · +5 hearth",
+    effectDetail:
+      "Winter frost slows crop growth (0.55×), while Taverns & Bakeries add +5 bonus Coziness.",
+    cropGrowthMult: 0.55,
+    harvestBonus: 0,
+    walkSpeedMult: 1.0,
+    hearthCozinessBonus: 5,
+  },
 };
 
 export const TRAIT_META: Record<VillagerTraitId, VillagerTraitDefinition> = {

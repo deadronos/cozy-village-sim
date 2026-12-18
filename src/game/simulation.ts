@@ -6,13 +6,23 @@ import {
   createCarriedResourceMesh,
   syncBuildingUpgradeVisuals,
 } from "./decorations.ts";
-import { findGridPath, gridPathToWorldWaypoints, type PathOptions } from "./pathfinding.ts";
+import {
+  computeWalkableComponents,
+  findGridPath,
+  getReachableComponentsFrom,
+  getWalkElevation,
+  gridPathToWorldWaypoints,
+  isTileReachableFromComponents,
+  isWalkableTile,
+  type PathOptions,
+} from "./pathfinding.ts";
 import { SAVE_SCHEMA_VERSION, type VillageSaveData } from "./storage.ts";
 import {
   BUILDING_DEFS,
   DEFAULT_ISLAND_CONFIG,
   JOB_META,
   MAP_SIZE,
+  SEASON_META,
   TRAIT_META,
   type BuildingInstance,
   type BuildingKind,
@@ -103,6 +113,18 @@ const CHIMNEY_OFFSETS: Partial<
 
 const SEASON_CYCLE: readonly Season[] = ["spring", "summer", "autumn", "winter"];
 
+function isTreeTile(t: GridTile): boolean {
+  return t.prop === "tree_pine" || t.prop === "tree_oak";
+}
+
+function isRipeFarmTile(t: GridTile): boolean {
+  return t.terrain === "farm" && t.cropStage >= 0.85;
+}
+
+function isFarmTile(t: GridTile): boolean {
+  return t.terrain === "farm";
+}
+
 export class VillageSimulation {
   public resources: ResourceBag = {
     wood: 38,
@@ -134,6 +156,9 @@ export class VillageSimulation {
   private nextId = 1;
   private nameIndex = 0;
   private navVersion = 1;
+  private walkableComponents: Int32Array | null = null;
+  private walkableComponentsNavVersion = -1;
+  private claimedTiles = new Map<string, string>();
   private popups: FloatingPopup[] = [];
   private emotes: EmoteBubble[] = [];
   private particles: Particle[] = [];
@@ -254,11 +279,26 @@ export class VillageSimulation {
     return cap;
   }
 
+  public isOverHousingCapacity(): boolean {
+    return this.villagers.length > this.getMaxPopulation();
+  }
+
+  public isVillagerUnhoused(villagerId: string): boolean {
+    const maxPop = this.getMaxPopulation();
+    if (this.villagers.length <= maxPop) return false;
+    const idx = this.villagers.findIndex((v) => v.id === villagerId);
+    return idx >= maxPop;
+  }
+
   public getCoziness(): number {
     let score = 0;
+    const hearthBonus = SEASON_META[this.season].hearthCozinessBonus;
     for (const b of this.buildings) {
       if (!b.constructed) continue;
       score += BUILDING_DEFS[b.kind].coziness * b.level;
+      if (hearthBonus > 0 && (b.kind === "tavern" || b.kind === "bakery")) {
+        score += hearthBonus;
+      }
     }
     // Bonus for painted meadows & chatty villagers
     for (let gz = 0; gz < MAP_SIZE; gz++) {
@@ -358,6 +398,7 @@ export class VillageSimulation {
     }
 
     const finalRot = def.shoreOnly ? this.world.getWaterFacingRotation(gx, gz) : rotation;
+    this.releaseTileClaimAt(gx, gz);
     this.spawnBuilding(kind, gx, gz, finalRot, def.buildTime === 0);
     if (kind === "bridge" || kind === "fishing_dock") {
       this.syncWaterPilings();
@@ -695,18 +736,31 @@ export class VillageSimulation {
 
       // Remove associated villager
       if (b.workerId) {
+        this.releaseVillagerClaim(b.workerId);
         const vIdx = this.villagers.findIndex((v) => v.id === b.workerId);
         if (vIdx !== -1) {
           this.scene.remove(this.villagers[vIdx]!.mesh);
           this.villagers.splice(vIdx, 1);
         }
+        if (this.selectedVillagerId === b.workerId) this.selectedVillagerId = null;
       }
       if (this.selectedBuildingId === b.id) this.selectedBuildingId = null;
+      this.releaseTileClaimAt(gx, gz);
 
       // Partial cozy refund
       const def = BUILDING_DEFS[b.kind];
       this.resources.wood += Math.floor((def.cost.wood ?? 0) * 0.5);
       this.resources.stone += Math.floor((def.cost.stone ?? 0) * 0.5);
+      if (def.housing && this.isOverHousingCapacity()) {
+        const pos = this.world.gridToWorld(gx, gz);
+        this.spawnPopup(
+          pos.x,
+          tile.elevation + 1.6,
+          pos.z,
+          "Housing low! Build a Cottage 🏡",
+          "#ffd166",
+        );
+      }
       if (b.kind === "bridge" || b.kind === "fishing_dock") {
         this.syncWaterPilings();
       }
@@ -718,6 +772,7 @@ export class VillageSimulation {
 
     if (tile.prop) {
       this.world.setTileProp(gx, gz, null);
+      this.releaseTileClaimAt(gx, gz);
       this.navVersion++;
       this.audio.playDemolish();
       return true;
@@ -728,6 +783,7 @@ export class VillageSimulation {
       (tile.terrain === "path" || tile.terrain === "farm" || tile.terrain === "meadow")
     ) {
       this.world.setTileTerrain(gx, gz, "grass");
+      this.releaseTileClaimAt(gx, gz);
       this.navVersion++;
       this.audio.playDemolish();
       this.onStateChanged?.();
@@ -763,6 +819,7 @@ export class VillageSimulation {
     if (tile.prop) {
       this.world.setTileProp(gx, gz, null);
     }
+    this.releaseTileClaimAt(gx, gz);
     this.world.setTileTerrain(gx, gz, paint);
     this.navVersion++;
     this.audio.playPaint();
@@ -839,6 +896,11 @@ export class VillageSimulation {
       path: [],
       pathNavVersion: this.navVersion,
       state: "idle",
+      taskKind: "work",
+      socialHubId: null,
+      pathBlocked: false,
+      sepX: 0,
+      sepZ: 0,
       statusText: `Ready as ${JOB_META[def.job].label}`,
       workTimer: 0,
       targetTile: null,
@@ -899,6 +961,46 @@ export class VillageSimulation {
     return fallback;
   }
 
+  private getWalkableComponents(): Int32Array {
+    if (!this.walkableComponents || this.walkableComponentsNavVersion !== this.navVersion) {
+      this.walkableComponents = computeWalkableComponents(this.world);
+      this.walkableComponentsNavVersion = this.navVersion;
+    }
+    return this.walkableComponents;
+  }
+
+  private getVillagerReachableComponents(v: VillagerInstance): Set<number> {
+    const grid = this.world.worldToGrid(v.x, v.z);
+    if (!grid) return new Set<number>();
+    return getReachableComponentsFrom(this.world, this.getWalkableComponents(), grid.gx, grid.gz);
+  }
+
+  private tileKey(gx: number, gz: number): string {
+    return `${gx},${gz}`;
+  }
+
+  private claimTile(gx: number, gz: number, villagerId: string): void {
+    this.releaseVillagerClaim(villagerId);
+    this.claimedTiles.set(this.tileKey(gx, gz), villagerId);
+  }
+
+  private releaseVillagerClaim(villagerId: string): void {
+    for (const [key, owner] of this.claimedTiles.entries()) {
+      if (owner === villagerId) {
+        this.claimedTiles.delete(key);
+      }
+    }
+  }
+
+  private releaseTileClaimAt(gx: number, gz: number): void {
+    this.claimedTiles.delete(this.tileKey(gx, gz));
+  }
+
+  private isTileClaimedByOther(gx: number, gz: number, villagerId: string): boolean {
+    const owner = this.claimedTiles.get(this.tileKey(gx, gz));
+    return owner !== undefined && owner !== villagerId;
+  }
+
   private setVillagerDestination(
     v: VillagerInstance,
     goalGx: number,
@@ -907,7 +1009,6 @@ export class VillageSimulation {
     finalOffset?: { x: number; z: number },
   ): boolean {
     const startGrid = this.world.worldToGrid(v.x, v.z);
-    const goalPos = this.world.gridToWorld(goalGx, goalGz);
 
     if (startGrid) {
       const gridPath = findGridPath(
@@ -922,6 +1023,7 @@ export class VillageSimulation {
         const waypoints = gridPathToWorldWaypoints(this.world, gridPath, finalOffset);
         v.path = waypoints;
         v.pathNavVersion = this.navVersion;
+        v.pathBlocked = false;
         const last = waypoints[waypoints.length - 1];
         v.targetX = last ? last.x : v.x;
         v.targetZ = last ? last.z : v.z;
@@ -929,45 +1031,73 @@ export class VillageSimulation {
       }
     }
 
-    // Fallback: direct waypoint if completely walled off so villagers never freeze
-    v.path = [{ x: goalPos.x + (finalOffset?.x ?? 0), z: goalPos.z + (finalOffset?.z ?? 0) }];
+    // Unreachable: never fall back to a straight-line water/cliff-crossing waypoint
+    v.path = [];
     v.pathNavVersion = this.navVersion;
-    v.targetX = v.path[0]!.x;
-    v.targetZ = v.path[0]!.z;
+    v.pathBlocked = true;
+    v.targetX = v.x;
+    v.targetZ = v.z;
     return false;
   }
 
   private rerouteVillager(v: VillagerInstance, home: BuildingInstance): void {
     v.pathNavVersion = this.navVersion;
     if (v.state === "returning") {
-      this.setVillagerDestination(v, home.gx, home.gz, {
+      const ok = this.setVillagerDestination(v, home.gx, home.gz, {
         goalAdjacent: home.kind !== "fishing_dock",
         allowGoalBuilding: home.kind === "fishing_dock",
       });
+      if (!ok) {
+        v.statusText = "Needs a bridge or steps to get home!";
+      }
       return;
     }
     if (v.state === "moving") {
-      if (v.targetBuildingId) {
-        const site = this.buildings.find((b) => b.id === v.targetBuildingId);
-        if (site) {
-          this.setVillagerDestination(v, site.gx, site.gz, { goalAdjacent: true });
+      if (v.taskKind === "social") {
+        const hub = this.buildings.find((b) => b.id === v.socialHubId && b.constructed);
+        if (hub && this.setVillagerDestination(v, hub.gx, hub.gz, { goalAdjacent: true })) {
           return;
         }
+        v.taskKind = "work";
+        v.socialHubId = null;
+        v.pathBlocked = false;
+        v.state = "idle";
+        return;
+      }
+      if (v.targetBuildingId) {
+        const site = this.buildings.find((b) => b.id === v.targetBuildingId && !b.constructed);
+        if (site && this.setVillagerDestination(v, site.gx, site.gz, { goalAdjacent: true })) {
+          return;
+        }
+        v.targetBuildingId = null;
+        v.pathBlocked = false;
+        v.state = "idle";
+        return;
       }
       if (v.targetTile) {
         const tile = this.world.getTile(v.targetTile.gx, v.targetTile.gz);
         const isPropTarget =
           tile?.prop === "tree_pine" || tile?.prop === "tree_oak" || tile?.prop === "rock";
-        this.setVillagerDestination(v, v.targetTile.gx, v.targetTile.gz, {
+        const ok = this.setVillagerDestination(v, v.targetTile.gx, v.targetTile.gz, {
           goalAdjacent: isPropTarget,
         });
+        if (!ok) {
+          this.releaseVillagerClaim(v.id);
+          v.targetTile = null;
+          v.pathBlocked = false;
+          v.state = "idle";
+        }
         return;
       }
       const targetGrid = this.world.worldToGrid(v.targetX, v.targetZ);
-      if (targetGrid) {
-        this.setVillagerDestination(v, targetGrid.gx, targetGrid.gz, {
+      if (
+        !targetGrid ||
+        !this.setVillagerDestination(v, targetGrid.gx, targetGrid.gz, {
           allowGoalBuilding: v.job === "fisherman",
-        });
+        })
+      ) {
+        v.pathBlocked = false;
+        v.state = "idle";
       }
     }
   }
@@ -1024,12 +1154,13 @@ export class VillageSimulation {
 
     // Grow farmfields & regrow stumps into saplings over time
     if (simDt > 0) {
+      const cropGrowthMult = SEASON_META[this.season].cropGrowthMult;
       for (let gz = 0; gz < MAP_SIZE; gz++) {
         for (let gx = 0; gx < MAP_SIZE; gx++) {
           const tile = this.world.getTile(gx, gz);
           if (!tile) continue;
           if (tile.terrain === "farm" && tile.cropStage < 1) {
-            tile.cropStage = Math.min(1, tile.cropStage + simDt * 0.055);
+            tile.cropStage = Math.min(1, tile.cropStage + simDt * 0.055 * cropGrowthMult);
             this.world.updateCropVisual(tile);
           }
           if (tile.prop === "stump") {
@@ -1046,6 +1177,9 @@ export class VillageSimulation {
       for (const v of this.villagers) {
         this.updateVillager(v, simDt, elapsed);
       }
+
+      // Subtle local separation so villagers sharing paths or the Tavern don't stack
+      this.updateVillagerSeparation(simDt);
 
       // Cozy villager-to-villager chats & housing-needed emote bubbles
       this.updateVillagerChats(simDt);
@@ -1220,7 +1354,9 @@ export class VillageSimulation {
     if (this.housingEmoteTimer > 0) return;
     this.housingEmoteTimer = 8.5;
 
-    if (this.villagers.length < this.getMaxPopulation()) return;
+    const maxPop = this.getMaxPopulation();
+    if (this.villagers.length < maxPop) return;
+
     for (const b of this.buildings) {
       if (!b.constructed || b.workerId) continue;
       const def = BUILDING_DEFS[b.kind];
@@ -1234,6 +1370,103 @@ export class VillageSimulation {
         variant: "wait",
         duration: 3.2,
       });
+    }
+
+    // If housing was demolished leaving excess villagers, gently remind the player
+    if (this.villagers.length > maxPop) {
+      for (let i = maxPop; i < this.villagers.length; i++) {
+        const v = this.villagers[i]!;
+        this.spawnEmote({
+          villagerId: v.id,
+          x: v.x + v.sepX,
+          y: v.mesh.position.y + 1.4,
+          z: v.z + v.sepZ,
+          icon: "🏡?",
+          variant: "wait",
+          duration: 3.0,
+        });
+      }
+    }
+  }
+
+  private updateVillagerSeparation(dt: number): void {
+    const count = this.villagers.length;
+    if (count === 0) return;
+
+    const separationRadius = 0.74;
+    const maxOffset = 0.44;
+    const pushX = new Float64Array(count);
+    const pushZ = new Float64Array(count);
+
+    for (let i = 0; i < count; i++) {
+      const a = this.villagers[i]!;
+      const ax = a.x + a.sepX;
+      const az = a.z + a.sepZ;
+      for (let j = i + 1; j < count; j++) {
+        const b = this.villagers[j]!;
+        const bx = b.x + b.sepX;
+        const bz = b.z + b.sepZ;
+        let dx = ax - bx;
+        let dz = az - bz;
+        let dist = Math.hypot(dx, dz);
+        if (dist >= separationRadius) continue;
+
+        if (dist < 0.001) {
+          // Deterministic spread angle when two villagers share identical coordinates
+          const angle = ((i * 7 + j * 13) % 12) * ((Math.PI * 2) / 12);
+          dx = Math.cos(angle);
+          dz = Math.sin(angle);
+          dist = 0.001;
+        }
+        const strength = ((separationRadius - dist) / separationRadius) * 0.42;
+        const nx = dx / dist;
+        const nz = dz / dist;
+        pushX[i]! += nx * strength;
+        pushZ[i]! += nz * strength;
+        pushX[j]! -= nx * strength;
+        pushZ[j]! -= nz * strength;
+      }
+    }
+
+    const blend = 1 - Math.exp(-dt * 8.5);
+    for (let i = 0; i < count; i++) {
+      const v = this.villagers[i]!;
+      let targetX = pushX[i]!;
+      let targetZ = pushZ[i]!;
+      const len = Math.hypot(targetX, targetZ);
+      if (len > maxOffset) {
+        const scale = maxOffset / len;
+        targetX *= scale;
+        targetZ *= scale;
+      }
+
+      // Ensure the separation offset never pushes a villager into water, buildings, or off cliffs
+      if (Math.abs(targetX) > 0.001 || Math.abs(targetZ) > 0.001) {
+        const currGrid = this.world.worldToGrid(v.x, v.z);
+        const currTile = currGrid ? this.world.getTile(currGrid.gx, currGrid.gz) : null;
+        const candGrid = this.world.worldToGrid(v.x + targetX, v.z + targetZ);
+        const candTile = candGrid ? this.world.getTile(candGrid.gx, candGrid.gz) : null;
+        const sameTile =
+          currGrid !== null &&
+          candGrid !== null &&
+          currGrid.gx === candGrid.gx &&
+          currGrid.gz === candGrid.gz;
+        const validNeighbor =
+          !sameTile &&
+          currTile !== null &&
+          candTile !== null &&
+          isWalkableTile(candTile) &&
+          Math.abs(getWalkElevation(candTile) - getWalkElevation(currTile)) <= 0.25;
+        if (!sameTile && !validNeighbor) {
+          targetX = 0;
+          targetZ = 0;
+        }
+      }
+
+      v.sepX = THREE.MathUtils.lerp(v.sepX, targetX, blend);
+      v.sepZ = THREE.MathUtils.lerp(v.sepZ, targetZ, blend);
+      v.mesh.position.x = v.x + v.sepX;
+      v.mesh.position.z = v.z + v.sepZ;
     }
   }
 
@@ -1265,10 +1498,39 @@ export class VillageSimulation {
     const toolBoost = this.getToolSpeedBonus();
     const breadBoost = this.getBreadSpeedBonus();
     const workTraitBoost = this.getVillagerWorkSpeed(v);
+    const unhousedMult = this.isVillagerUnhoused(v.id) ? 0.8 : 1.0;
+    const seasonWalkMult = SEASON_META[this.season].walkSpeedMult;
     const homeLevel = home.level;
 
     if (v.state === "idle") {
       this.pickTaskForVillager(v, home, dt);
+      return;
+    }
+
+    if (v.state === "socializing") {
+      const currGrid = this.world.worldToGrid(v.x, v.z);
+      const currTile = currGrid ? this.world.getTile(currGrid.gx, currGrid.gz) : null;
+      const baseElevation = currTile?.hasBridge
+        ? 0.14
+        : currTile?.hasSteps
+          ? currTile.elevation + 0.22
+          : (currTile?.elevation ?? 0);
+      v.mesh.userData["baseY"] = baseElevation;
+      v.mesh.position.set(
+        v.x + v.sepX,
+        baseElevation + Math.abs(Math.sin(elapsed * 3.2 + v.walkPhase)) * 0.025,
+        v.z + v.sepZ,
+      );
+      if (v.toolMesh) {
+        v.toolMesh.rotation.x = 0;
+      }
+
+      v.workTimer -= dt;
+      if (v.workTimer <= 0) {
+        v.taskKind = "work";
+        v.socialHubId = null;
+        v.state = "idle";
+      }
       return;
     }
 
@@ -1289,10 +1551,36 @@ export class VillageSimulation {
       const prevBaseY = (v.mesh.userData["baseY"] as number | undefined) ?? targetBaseElev;
       const baseElevation = THREE.MathUtils.lerp(prevBaseY, targetBaseElev, Math.min(1, dt * 14));
       v.mesh.userData["baseY"] = baseElevation;
+
+      // If a returning villager is cut off from home (e.g. demolished bridge), wait safely instead of crossing water
+      if (v.pathBlocked) {
+        v.mesh.position.set(v.x + v.sepX, baseElevation, v.z + v.sepZ);
+        if (v.state === "returning") {
+          v.statusText = "Needs a bridge or steps to get home!";
+          this.tickWaitEmote(v, dt, "🌉?");
+        } else {
+          this.releaseVillagerClaim(v.id);
+          v.targetTile = null;
+          v.targetBuildingId = null;
+          v.socialHubId = null;
+          v.taskKind = "work";
+          v.pathBlocked = false;
+          v.state = "idle";
+        }
+        return;
+      }
+
       const onRoad = currTile?.terrain === "path" || Boolean(currTile?.hasBridge);
       const pathBoost = onRoad ? 1.45 : 1.0;
       const traitWalkBoost = v.trait === "fast_walker" ? 1.25 : 1.0;
-      const speed = 2.4 * pathBoost * traitWalkBoost * breadBoost * (0.9 + toolBoost * 0.1);
+      const speed =
+        2.4 *
+        pathBoost *
+        traitWalkBoost *
+        breadBoost *
+        seasonWalkMult *
+        unhousedMult *
+        (0.9 + toolBoost * 0.1);
 
       const nextWp = v.path[0];
       const goalX = nextWp ? nextWp.x : v.targetX;
@@ -1313,8 +1601,27 @@ export class VillageSimulation {
 
         // Reached final destination
         if (v.state === "moving") {
-          v.state = "working";
-          v.workTimer = this.getWorkDuration(v.job) / (toolBoost * breadBoost * workTraitBoost);
+          if (v.taskKind === "social") {
+            v.state = "socializing";
+            v.workTimer = 2.6 + Math.random() * 1.4;
+            if (v.toolMesh) v.toolMesh.rotation.x = 0;
+            const hub = v.socialHubId
+              ? this.buildings.find((b) => b.id === v.socialHubId)
+              : undefined;
+            this.spawnEmote({
+              villagerId: v.id,
+              x: v.x + v.sepX,
+              y: baseElevation + 1.4,
+              z: v.z + v.sepZ,
+              icon: hub?.kind === "tavern" ? "🍺" : "🎵",
+              duration: 2.2,
+            });
+          } else {
+            v.state = "working";
+            v.workTimer =
+              this.getWorkDuration(v.job) /
+              (toolBoost * breadBoost * workTraitBoost * unhousedMult);
+          }
         } else {
           // Arrived home -> deposit carried resources
           if (v.carrying && v.carryingAmount > 0) {
@@ -1342,9 +1649,9 @@ export class VillageSimulation {
             );
             this.spawnEmote({
               villagerId: v.id,
-              x: v.x,
+              x: v.x + v.sepX,
               y: baseElevation + 1.45,
-              z: v.z,
+              z: v.z + v.sepZ,
               icon: v.carrying === "tools" ? "⚒️" : v.carrying === "bread" ? "🥐" : "✨",
               duration: 1.8,
             });
@@ -1362,7 +1669,11 @@ export class VillageSimulation {
         v.z += (dz / dist) * step;
         v.walkPhase += dt * 11 * pathBoost * traitWalkBoost;
         v.mesh.rotation.y = Math.atan2(dx, dz);
-        v.mesh.position.set(v.x, baseElevation + Math.abs(Math.sin(v.walkPhase)) * 0.09, v.z);
+        v.mesh.position.set(
+          v.x + v.sepX,
+          baseElevation + Math.abs(Math.sin(v.walkPhase)) * 0.09,
+          v.z + v.sepZ,
+        );
       }
       return;
     }
@@ -1377,7 +1688,11 @@ export class VillageSimulation {
           ? currTile.elevation + 0.22
           : (currTile?.elevation ?? 0);
       v.mesh.userData["baseY"] = baseElevation;
-      v.mesh.position.set(v.x, baseElevation + Math.abs(Math.sin(elapsed * 8)) * 0.05, v.z);
+      v.mesh.position.set(
+        v.x + v.sepX,
+        baseElevation + Math.abs(Math.sin(elapsed * 8)) * 0.05,
+        v.z + v.sepZ,
+      );
       if (v.toolMesh) {
         v.toolMesh.rotation.x = Math.sin(elapsed * 12) * 0.65;
       }
@@ -1391,7 +1706,7 @@ export class VillageSimulation {
         }
         const def = BUILDING_DEFS[site.kind];
         site.buildProgress +=
-          (dt * toolBoost * workTraitBoost * (1 + (homeLevel - 1) * 0.35)) /
+          (dt * toolBoost * workTraitBoost * unhousedMult * (1 + (homeLevel - 1) * 0.35)) /
           Math.max(def.buildTime, 1);
         v.statusText = `Building ${def.name} (${Math.min(99, Math.floor(site.buildProgress * 100))}%)`;
         if (Math.random() < dt * 4) {
@@ -1407,9 +1722,9 @@ export class VillageSimulation {
           this.completeBuilding(site);
           this.spawnEmote({
             villagerId: v.id,
-            x: v.x,
+            x: v.x + v.sepX,
             y: baseElevation + 1.45,
-            z: v.z,
+            z: v.z + v.sepZ,
             icon: "🎉",
             duration: 2.4,
           });
@@ -1451,19 +1766,57 @@ export class VillageSimulation {
     }
   }
 
+  private pickNearestReachableHub(
+    v: VillagerInstance,
+    components: Int32Array,
+    startComps: Set<number>,
+  ): BuildingInstance | null {
+    const priorities: readonly BuildingKind[] = ["tavern", "cottage", "town_hall"];
+    for (const kind of priorities) {
+      let best: BuildingInstance | null = null;
+      let bestDist = Infinity;
+      for (const b of this.buildings) {
+        if (!b.constructed || b.kind !== kind) continue;
+        if (
+          !isTileReachableFromComponents(this.world, components, startComps, b.gx, b.gz, {
+            goalAdjacent: true,
+          })
+        ) {
+          continue;
+        }
+        const pos = this.world.gridToWorld(b.gx, b.gz);
+        const dist = Math.hypot(pos.x - v.x, pos.z - v.z);
+        if (dist < bestDist) {
+          bestDist = dist;
+          best = b;
+        }
+      }
+      if (best) return best;
+    }
+    return null;
+  }
+
   private pickTaskForVillager(v: VillagerInstance, home: BuildingInstance, dt: number): void {
-    // Cozy Dusk Nightlife: villagers occasionally stroll toward the Tavern, Cottages, or Town Hall square
+    this.releaseVillagerClaim(v.id);
+    v.taskKind = "work";
+    v.socialHubId = null;
+    v.pathBlocked = false;
+
+    const components = this.getWalkableComponents();
+    const startComps = this.getVillagerReachableComponents(v);
+
+    // Cozy Dusk Nightlife: villagers occasionally stroll toward a reachable Tavern, Cottage, or Town Hall
     if (this.timeOfDay === "dusk" && !v.carrying && Math.random() < 0.32) {
-      const socialHub =
-        this.buildings.find((b) => b.kind === "tavern" && b.constructed) ??
-        this.buildings.find((b) => b.kind === "cottage" && b.constructed) ??
-        this.buildings.find((b) => b.kind === "town_hall" && b.constructed);
-      if (socialHub) {
+      const socialHub = this.pickNearestReachableHub(v, components, startComps);
+      if (
+        socialHub &&
+        this.setVillagerDestination(v, socialHub.gx, socialHub.gz, { goalAdjacent: true })
+      ) {
         v.targetBuildingId = null;
         v.targetTile = null;
-        this.setVillagerDestination(v, socialHub.gx, socialHub.gz, { goalAdjacent: true });
+        v.taskKind = "social";
+        v.socialHubId = socialHub.id;
         v.state = "moving";
-        v.workTimer = 2.6;
         v.statusText =
           socialHub.kind === "tavern"
             ? "Unwinding at the Cozy Tavern"
@@ -1472,9 +1825,9 @@ export class VillageSimulation {
               : "Evening stroll in the town square";
         this.spawnEmote({
           villagerId: v.id,
-          x: v.x,
+          x: v.x + v.sepX,
           y: v.mesh.position.y + 1.35,
-          z: v.z,
+          z: v.z + v.sepZ,
           icon: socialHub.kind === "tavern" ? "🍺" : "🏮",
           duration: 2.2,
         });
@@ -1483,39 +1836,102 @@ export class VillageSimulation {
     }
 
     if (v.job === "builder") {
-      // Find nearest unconstructed building
-      const site = this.buildings.find((b) => !b.constructed);
-      if (site) {
-        v.targetBuildingId = site.id;
+      const unconstructed = this.buildings.filter((b) => !b.constructed);
+      if (unconstructed.length > 0) {
+        const reachableSites = unconstructed.filter((b) =>
+          isTileReachableFromComponents(this.world, components, startComps, b.gx, b.gz, {
+            goalAdjacent: true,
+          }),
+        );
+
+        if (reachableSites.length > 0) {
+          // Pick nearest reachable site, preferring sites with fewer already-assigned builders
+          let bestSite: BuildingInstance | null = null;
+          let bestAssigned = Infinity;
+          let bestDist = Infinity;
+          for (const site of reachableSites) {
+            let assigned = 0;
+            for (const other of this.villagers) {
+              if (
+                other.id !== v.id &&
+                other.job === "builder" &&
+                other.targetBuildingId === site.id &&
+                (other.state === "moving" || other.state === "working")
+              ) {
+                assigned++;
+              }
+            }
+            const sitePos = this.world.gridToWorld(site.gx, site.gz);
+            const dist = Math.hypot(sitePos.x - v.x, sitePos.z - v.z);
+            if (assigned < bestAssigned || (assigned === bestAssigned && dist < bestDist)) {
+              bestAssigned = assigned;
+              bestDist = dist;
+              bestSite = site;
+            }
+          }
+
+          if (
+            bestSite &&
+            this.setVillagerDestination(v, bestSite.gx, bestSite.gz, { goalAdjacent: true })
+          ) {
+            v.targetBuildingId = bestSite.id;
+            v.targetTile = null;
+            v.state = "moving";
+            v.statusText = `Heading to build ${BUILDING_DEFS[bestSite.kind].name}`;
+            return;
+          }
+        }
+
+        // Valid build sites exist on the map, but none are reachable from this builder's component
+        v.targetBuildingId = null;
         v.targetTile = null;
-        this.setVillagerDestination(v, site.gx, site.gz, { goalAdjacent: true });
-        v.state = "moving";
-        v.statusText = `Heading to build ${BUILDING_DEFS[site.kind].name}`;
-      } else {
-        // Cozy patrol on nearby walkable tiles (preferring paths)
-        const patrolTile = this.pickPatrolTile(home.gx, home.gz);
+        v.statusText = "Build site unreachable — build a bridge!";
+        this.tickWaitEmote(v, dt, "🌉?");
+        return;
+      }
+
+      // Cozy patrol on nearby reachable walkable tiles (preferring paths)
+      const patrolTile = this.pickPatrolTile(home.gx, home.gz, components, startComps);
+      if (patrolTile && this.setVillagerDestination(v, patrolTile.gx, patrolTile.gz)) {
         v.targetBuildingId = null;
         v.targetTile = patrolTile;
-        this.setVillagerDestination(v, patrolTile.gx, patrolTile.gz);
         v.state = "moving";
         v.workTimer = 1.5;
         v.statusText = "Inspecting village structures";
+      } else {
+        v.statusText = "Keeping watch over the village";
       }
       return;
     }
 
     if (v.job === "lumberjack") {
-      const treeTile = this.findNearestTile(
-        home.gx,
-        home.gz,
-        (t) => t.prop === "tree_pine" || t.prop === "tree_oak",
-      );
-      if (treeTile) {
+      const treeTile = this.findNearestTile(home.gx, home.gz, isTreeTile, {
+        components,
+        startComps,
+        pathOptions: { goalAdjacent: true },
+        excludeClaimedByOtherFor: v.id,
+      });
+      if (
+        treeTile &&
+        this.setVillagerDestination(v, treeTile.gx, treeTile.gz, { goalAdjacent: true })
+      ) {
+        this.claimTile(treeTile.gx, treeTile.gz, v.id);
         v.targetTile = { gx: treeTile.gx, gz: treeTile.gz };
         v.targetBuildingId = null;
-        this.setVillagerDestination(v, treeTile.gx, treeTile.gz, { goalAdjacent: true });
         v.state = "moving";
         v.statusText = "Walking to chop timber";
+      } else if (this.hasMatchingTile(isTreeTile)) {
+        const anyReachableTree = this.findNearestTile(home.gx, home.gz, isTreeTile, {
+          components,
+          startComps,
+          pathOptions: { goalAdjacent: true },
+        });
+        if (anyReachableTree) {
+          v.statusText = "Waiting for an available tree";
+        } else {
+          v.statusText = "Trees unreachable — build a bridge!";
+          this.tickWaitEmote(v, dt, "🌉?");
+        }
       } else {
         v.statusText = "Waiting for trees (paint Trees!)";
         this.tickWaitEmote(v, dt, "🌲?");
@@ -1524,20 +1940,36 @@ export class VillageSimulation {
     }
 
     if (v.job === "farmer") {
-      // Prefer ripe farmfields, else tend growing ones
+      // Prefer nearest reachable unclaimed ripe farmfield, else tend unclaimed growing ones
       const farmTile =
-        this.findNearestTile(
-          home.gx,
-          home.gz,
-          (t) => t.terrain === "farm" && t.cropStage >= 0.85,
-        ) ?? this.findNearestTile(home.gx, home.gz, (t) => t.terrain === "farm");
-      if (farmTile) {
+        this.findNearestTile(home.gx, home.gz, isRipeFarmTile, {
+          components,
+          startComps,
+          excludeClaimedByOtherFor: v.id,
+        }) ??
+        this.findNearestTile(home.gx, home.gz, isFarmTile, {
+          components,
+          startComps,
+          excludeClaimedByOtherFor: v.id,
+        });
+      if (farmTile && this.setVillagerDestination(v, farmTile.gx, farmTile.gz)) {
+        this.claimTile(farmTile.gx, farmTile.gz, v.id);
         v.targetTile = { gx: farmTile.gx, gz: farmTile.gz };
         v.targetBuildingId = null;
-        this.setVillagerDestination(v, farmTile.gx, farmTile.gz);
         v.state = "moving";
         v.statusText =
           farmTile.cropStage >= 0.85 ? "Heading to harvest wheat" : "Tending farmfields";
+      } else if (this.hasMatchingTile(isFarmTile)) {
+        const anyReachableFarm = this.findNearestTile(home.gx, home.gz, isFarmTile, {
+          components,
+          startComps,
+        });
+        if (anyReachableFarm) {
+          v.statusText = "Waiting for an available farmfield";
+        } else {
+          v.statusText = "Farms unreachable — build a bridge!";
+          this.tickWaitEmote(v, dt, "🌉?");
+        }
       } else {
         v.statusText = "Needs painted Farmfields nearby!";
         this.tickWaitEmote(v, dt, "🌾?");
@@ -1549,32 +1981,49 @@ export class VillageSimulation {
       // Walk onto the fishing dock pier
       v.targetTile = null;
       v.targetBuildingId = null;
-      this.setVillagerDestination(
-        v,
-        home.gx,
-        home.gz,
-        { allowGoalBuilding: true },
-        { x: 0.25, z: 0.25 },
-      );
-      v.state = "moving";
-      v.statusText = "Casting line off the dock";
+      if (
+        this.setVillagerDestination(
+          v,
+          home.gx,
+          home.gz,
+          { allowGoalBuilding: true },
+          { x: 0.25, z: 0.25 },
+        )
+      ) {
+        v.state = "moving";
+        v.statusText = "Casting line off the dock";
+      } else {
+        v.statusText = "Fishing dock unreachable — build a bridge!";
+        this.tickWaitEmote(v, dt, "🌉?");
+      }
       return;
     }
 
     if (v.job === "smith") {
-      const rockTile = this.findNearestTile(home.gx, home.gz, (t) => t.prop === "rock");
-      if (rockTile && Math.random() < 0.45) {
+      const rockTile = this.findNearestTile(home.gx, home.gz, (t) => t.prop === "rock", {
+        components,
+        startComps,
+        pathOptions: { goalAdjacent: true },
+      });
+      if (
+        rockTile &&
+        Math.random() < 0.45 &&
+        this.setVillagerDestination(v, rockTile.gx, rockTile.gz, { goalAdjacent: true })
+      ) {
         v.targetTile = { gx: rockTile.gx, gz: rockTile.gz };
         v.targetBuildingId = null;
-        this.setVillagerDestination(v, rockTile.gx, rockTile.gz, { goalAdjacent: true });
         v.state = "moving";
         v.statusText = "Mining stone & iron ore";
       } else {
         v.targetTile = null;
         v.targetBuildingId = null;
-        this.setVillagerDestination(v, home.gx, home.gz, { goalAdjacent: true });
-        v.state = "moving";
-        v.statusText = "Forging tools at the anvil";
+        if (this.setVillagerDestination(v, home.gx, home.gz, { goalAdjacent: true })) {
+          v.state = "moving";
+          v.statusText = "Forging tools at the anvil";
+        } else {
+          v.statusText = "Smithy unreachable — build a bridge!";
+          this.tickWaitEmote(v, dt, "🌉?");
+        }
       }
       return;
     }
@@ -1582,46 +2031,66 @@ export class VillageSimulation {
     if (v.job === "baker") {
       v.targetTile = null;
       v.targetBuildingId = null;
-      this.setVillagerDestination(v, home.gx, home.gz, { goalAdjacent: true });
-      v.state = "moving";
-      v.statusText = this.resources.food >= 2 ? "Baking warm loaves" : "Kneading hearth dough";
+      if (this.setVillagerDestination(v, home.gx, home.gz, { goalAdjacent: true })) {
+        v.state = "moving";
+        v.statusText = this.resources.food >= 2 ? "Baking warm loaves" : "Kneading hearth dough";
+      } else {
+        v.statusText = "Bakery unreachable — build a bridge!";
+        this.tickWaitEmote(v, dt, "🌉?");
+      }
       return;
     }
 
     if (v.job === "sawyer") {
       v.targetTile = null;
       v.targetBuildingId = null;
-      this.setVillagerDestination(v, home.gx, home.gz, { goalAdjacent: true });
-      v.state = "moving";
-      v.statusText =
-        this.resources.wood >= 2 ? "Sawing timber into planks" : "Trimming scrap planks";
+      if (this.setVillagerDestination(v, home.gx, home.gz, { goalAdjacent: true })) {
+        v.state = "moving";
+        v.statusText =
+          this.resources.wood >= 2 ? "Sawing timber into planks" : "Trimming scrap planks";
+      } else {
+        v.statusText = "Sawmill unreachable — build a bridge!";
+        this.tickWaitEmote(v, dt, "🌉?");
+      }
       return;
     }
 
     if (v.job === "miner") {
       v.targetTile = null;
       v.targetBuildingId = null;
-      this.setVillagerDestination(v, home.gx, home.gz, { goalAdjacent: true });
-      v.state = "moving";
-      v.statusText = "Quarrying fresh stone blocks";
+      if (this.setVillagerDestination(v, home.gx, home.gz, { goalAdjacent: true })) {
+        v.state = "moving";
+        v.statusText = "Quarrying fresh stone blocks";
+      } else {
+        v.statusText = "Quarry unreachable — build a bridge!";
+        this.tickWaitEmote(v, dt, "🌉?");
+      }
     }
   }
 
-  private pickPatrolTile(homeGx: number, homeGz: number): { gx: number; gz: number } {
+  private pickPatrolTile(
+    homeGx: number,
+    homeGz: number,
+    components: Int32Array,
+    startComps: Set<number>,
+  ): { gx: number; gz: number } | null {
     const homeElev = this.world.getTile(homeGx, homeGz)?.elevation ?? 0;
     const candidates: { gx: number; gz: number; isPath: boolean }[] = [];
     for (let dz = -3; dz <= 3; dz++) {
       for (let dx = -3; dx <= 3; dx++) {
         if (dx === 0 && dz === 0) continue;
-        const t = this.world.getTile(homeGx + dx, homeGz + dz);
+        const gx = homeGx + dx;
+        const gz = homeGz + dz;
+        const t = this.world.getTile(gx, gz);
         if (!t || t.terrain === "water" || t.buildingId !== null) continue;
         if (Math.abs(t.elevation - homeElev) > 0.25 && !t.hasSteps) continue;
+        if (!isTileReachableFromComponents(this.world, components, startComps, gx, gz)) continue;
         candidates.push({ gx: t.gx, gz: t.gz, isPath: t.terrain === "path" });
       }
     }
     const paths = candidates.filter((c) => c.isPath);
     const pool = paths.length > 0 && Math.random() < 0.7 ? paths : candidates;
-    if (pool.length === 0) return { gx: homeGx, gz: homeGz };
+    if (pool.length === 0) return null;
     const chosen = pool[Math.floor(Math.random() * pool.length)]!;
     return { gx: chosen.gx, gz: chosen.gz };
   }
@@ -1645,9 +2114,11 @@ export class VillageSimulation {
   private finishWorkAction(v: VillagerInstance, home: BuildingInstance): void {
     const bonus = home.level;
     const vElev = v.mesh.position.y;
+    this.releaseVillagerClaim(v.id);
 
     if (v.job === "lumberjack" && v.targetTile) {
       const tile = this.world.getTile(v.targetTile.gx, v.targetTile.gz);
+      v.targetTile = null;
       if (tile && (tile.prop === "tree_pine" || tile.prop === "tree_oak")) {
         this.world.setTileProp(tile.gx, tile.gz, "stump");
         tile.regrowTimer = 0;
@@ -1658,12 +2129,15 @@ export class VillageSimulation {
       }
       this.setVillagerDestination(v, home.gx, home.gz, { goalAdjacent: true });
       v.state = "returning";
-      v.statusText = "Carrying timber home";
+      v.statusText = v.pathBlocked
+        ? "Needs a bridge or steps to get home!"
+        : "Carrying timber home";
       return;
     }
 
     if (v.job === "farmer" && v.targetTile) {
       const tile = this.world.getTile(v.targetTile.gx, v.targetTile.gz);
+      v.targetTile = null;
       if (tile && tile.terrain === "farm") {
         if (tile.cropStage >= 0.85) {
           tile.cropStage = 0.15;
@@ -1675,12 +2149,16 @@ export class VillageSimulation {
               Math.hypot(b.gx - tile.gx, b.gz - tile.gz) <= 5.5,
           );
           const greenThumbBonus = v.trait === "green_thumb" ? 1 : 0;
+          const seasonHarvestBonus = SEASON_META[this.season].harvestBonus;
           v.carrying = "food";
-          v.carryingAmount = (2 + bonus + greenThumbBonus) * (hasWindmill ? 2 : 1);
+          v.carryingAmount =
+            (2 + bonus + greenThumbBonus + seasonHarvestBonus) * (hasWindmill ? 2 : 1);
           this.spawnParticles(v.x, vElev + 0.5, v.z, 0xf2cf52, 6);
           this.setVillagerDestination(v, home.gx, home.gz, { goalAdjacent: true });
           v.state = "returning";
-          v.statusText = "Delivering golden wheat";
+          v.statusText = v.pathBlocked
+            ? "Needs a bridge or steps to get home!"
+            : "Delivering golden wheat";
           return;
         }
         // Tending speeds up growth (Green Thumb nurtures even faster!)
@@ -1775,10 +2253,26 @@ export class VillageSimulation {
     v.state = "idle";
   }
 
+  private hasMatchingTile(pred: (tile: GridTile) => boolean): boolean {
+    for (let gz = 0; gz < MAP_SIZE; gz++) {
+      for (let gx = 0; gx < MAP_SIZE; gx++) {
+        const t = this.world.getTile(gx, gz);
+        if (t && pred(t)) return true;
+      }
+    }
+    return false;
+  }
+
   private findNearestTile(
     fromGx: number,
     fromGz: number,
     pred: (tile: GridTile) => boolean,
+    filter?: {
+      components?: Int32Array;
+      startComps?: Set<number>;
+      pathOptions?: PathOptions;
+      excludeClaimedByOtherFor?: string;
+    },
   ): GridTile | null {
     let best: GridTile | null = null;
     let bestDist = Infinity;
@@ -1786,6 +2280,26 @@ export class VillageSimulation {
       for (let gx = 0; gx < MAP_SIZE; gx++) {
         const t = this.world.getTile(gx, gz);
         if (!t || !pred(t)) continue;
+        if (
+          filter?.excludeClaimedByOtherFor &&
+          this.isTileClaimedByOther(gx, gz, filter.excludeClaimedByOtherFor)
+        ) {
+          continue;
+        }
+        if (
+          filter?.components &&
+          filter.startComps &&
+          !isTileReachableFromComponents(
+            this.world,
+            filter.components,
+            filter.startComps,
+            gx,
+            gz,
+            filter.pathOptions,
+          )
+        ) {
+          continue;
+        }
         const d = Math.hypot(gx - fromGx, gz - fromGz);
         if (d < bestDist) {
           bestDist = d;
@@ -1932,9 +2446,9 @@ export class VillageSimulation {
           this.emotes.splice(i, 1);
           continue;
         }
-        e.x = owner.x;
+        e.x = owner.x + owner.sepX;
         e.y = owner.mesh.position.y + 1.4;
-        e.z = owner.z;
+        e.z = owner.z + owner.sepZ;
       } else if (e.buildingId) {
         const b = this.buildings.find((x) => x.id === e.buildingId);
         if (!b || b.workerId) {
@@ -2038,6 +2552,9 @@ export class VillageSimulation {
       p.el.remove();
     }
     this.popups = [];
+    this.claimedTiles.clear();
+    this.walkableComponents = null;
+    this.walkableComponentsNavVersion = -1;
     this.selectedBuildingId = null;
     this.selectedVillagerId = null;
   }
@@ -2142,6 +2659,11 @@ export class VillageSimulation {
         path: [],
         pathNavVersion: this.navVersion,
         state: "idle",
+        taskKind: "work",
+        socialHubId: null,
+        pathBlocked: false,
+        sepX: 0,
+        sepZ: 0,
         statusText: `Ready as ${JOB_META[sv.job].label}`,
         workTimer: 0,
         targetTile: null,
